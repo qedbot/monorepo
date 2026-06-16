@@ -71,7 +71,7 @@ where
         locs: impl IntoIterator<Item = Location<F>>,
         key: &K,
     ) -> Result<LocatedKey<F, K, V>, crate::qmdb::Error<F>> {
-        let reader = self.log.reader().await;
+        let reader = self.log.reader();
         for loc in locs {
             // Iterate over conflicts in the snapshot entry to find the span.
             let data = Self::get_update_op(&reader, loc).await?;
@@ -127,7 +127,7 @@ where
     ) -> Result<Option<(Update<K, V>, Location<F>)>, crate::qmdb::Error<F>> {
         // Collect to avoid holding a borrow across await points (rust-lang/rust#100013).
         let locs: Vec<Location<F>> = self.snapshot.get(key).copied().collect();
-        let reader = self.log.reader().await;
+        let reader = self.log.reader();
         for loc in locs {
             let op = reader.read(*loc).await?;
             assert!(
@@ -202,7 +202,7 @@ where
         &self,
         locs: impl IntoIterator<Item = &Location<F>>,
     ) -> Result<Vec<Update<K, V>>, crate::qmdb::Error<F>> {
-        let reader = self.log.reader().await;
+        let reader = self.log.reader();
         let futures = locs
             .into_iter()
             .map(|loc| Self::get_update_op(&reader, *loc));
@@ -541,10 +541,10 @@ mod test {
         let merkleized = db.new_batch().merkleize(&db, None).await.unwrap();
         let _ = db.apply_batch(merkleized).await.unwrap();
         db.commit().await.unwrap();
-        let op_count = db.bounds().await.end;
+        let op_count = db.bounds().end;
         let root = db.root();
         let mut db = reopen_db(context.child("reopen").with_attribute("index", 1)).await;
-        assert_eq!(db.bounds().await.end, op_count);
+        assert_eq!(db.bounds().end, op_count);
         assert_eq!(db.root(), root);
 
         // Re-activate the keys by updating them.
@@ -599,12 +599,12 @@ mod test {
         db.commit().await.unwrap();
 
         // Confirm close/reopen gets us back to the same state.
-        let op_count = db.bounds().await.end;
+        let op_count = db.bounds().end;
         let root = db.root();
         let mut db = reopen_db(context.child("reopen").with_attribute("index", 2)).await;
 
         assert_eq!(db.root(), root);
-        assert_eq!(db.bounds().await.end, op_count);
+        assert_eq!(db.bounds().end, op_count);
 
         // Commit will raise the inactivity floor, which won't affect state but will affect the
         // root.

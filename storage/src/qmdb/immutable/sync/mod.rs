@@ -95,7 +95,7 @@ where
             Index::new(context.child("snapshot"), db_config.translator.clone());
 
         let (last_commit_loc, inactivity_floor_loc) = {
-            let reader = journal.journal.reader().await;
+            let reader = journal.journal.reader();
             let bounds = reader.bounds();
             let last_commit_loc = Location::<F>::new(
                 bounds
@@ -136,7 +136,7 @@ where
             inactivity_floor_loc,
             metrics,
         };
-        db.update_metrics().await;
+        db.update_metrics();
 
         db.sync().await?;
         Ok(db)

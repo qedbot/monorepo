@@ -83,7 +83,7 @@ where
         .await?;
 
         let (last_commit_loc, inactivity_floor_loc) = {
-            let reader = journal.reader().await;
+            let reader = journal.reader();
             let bounds = reader.bounds();
             let loc = bounds
                 .end
@@ -112,7 +112,7 @@ where
             inactivity_floor_loc,
             metrics,
         };
-        db.update_metrics().await;
+        db.update_metrics();
 
         db.sync().await?;
         Ok(db)

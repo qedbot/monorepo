@@ -438,7 +438,7 @@ where
             }
 
             // Update the operation's snapshot location to point to tip.
-            cursor.update(Location::<F>::new(self.log.size().await));
+            cursor.update(Location::<F>::new(self.log.size()));
         }
 
         // Apply the operation at tip.
@@ -460,7 +460,7 @@ where
         &mut self,
         mut inactivity_floor_loc: Location<F>,
     ) -> Result<Location<F>, Error<F>> {
-        let tip_loc: Location<F> = Location::new(self.log.size().await);
+        let tip_loc: Location<F> = Location::new(self.log.size());
         loop {
             assert!(
                 *inactivity_floor_loc < tip_loc,
@@ -469,7 +469,7 @@ where
             let old_loc = inactivity_floor_loc;
             inactivity_floor_loc += 1;
             let op = {
-                let reader = self.log.reader().await;
+                let reader = self.log.reader();
                 reader.read(*old_loc).await?
             };
             if self.move_op_if_active(op, old_loc).await? {

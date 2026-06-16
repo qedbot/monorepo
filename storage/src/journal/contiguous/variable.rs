@@ -1878,11 +1878,11 @@ impl<B: Blob, V: CodecShared> replay::Source for TailReplayState<B, V> {
 impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
     type Item = V;
 
-    async fn reader(&self) -> impl super::Reader<Item = V> + '_ {
+    fn reader(&self) -> impl super::Reader<Item = V> + '_ {
         Self::reader(self)
     }
 
-    async fn size(&self) -> u64 {
+    fn size(&self) -> u64 {
         Self::size(self)
     }
 }

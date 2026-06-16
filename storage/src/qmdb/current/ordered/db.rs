@@ -247,7 +247,6 @@ where
                     .any
                     .log
                     .reader()
-                    .await
                     .read(*self.any.last_commit_loc)
                     .await?;
                 let Operation::CommitFloor(value, floor) = op else {

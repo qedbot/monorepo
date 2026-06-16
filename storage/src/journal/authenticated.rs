@@ -274,8 +274,8 @@ where
     S: Strategy,
 {
     /// Returns the Location of the next item appended to the journal.
-    pub async fn size(&self) -> Location<F> {
-        Location::new(self.journal.size().await)
+    pub fn size(&self) -> Location<F> {
+        Location::new(self.journal.size())
     }
 
     /// Compute the root of the Merkle structure using `inactive_peaks` and the bagging carried by
@@ -396,7 +396,7 @@ where
         apply_batch_size: u64,
     ) -> Result<(), Error<F>> {
         // Rewind Merkle structure elements that are ahead of the journal.
-        let journal_size = journal.size().await;
+        let journal_size = journal.size();
         let mut merkle_leaves = merkle.leaves();
         if merkle_leaves > journal_size {
             let rewind_count = merkle_leaves - journal_size;
@@ -417,7 +417,7 @@ where
                 replay_count, "Merkle structure lags behind journal, replaying journal to catch up"
             );
 
-            let reader = journal.reader().await;
+            let reader = journal.reader();
             while merkle_leaves < journal_size {
                 let batch = {
                     let mut batch = merkle.new_batch();
@@ -437,7 +437,7 @@ where
         }
 
         // At this point the Merkle structure and journal should be consistent.
-        assert_eq!(journal.size().await, *merkle.leaves());
+        assert_eq!(journal.size(), *merkle.leaves());
 
         Ok(())
     }
@@ -493,7 +493,7 @@ where
         // batches are skipped by tracking cumulative leaf count.
         // Batches are collected into a single append_many call to acquire the
         // journal's write lock once instead of per-batch.
-        let committed_leaves = self.journal.size().await;
+        let committed_leaves = self.journal.size();
         let base_leaves = *Location::<F>::try_from(base_size)?;
         let mut batch_leaf_end = base_leaves;
         let mut batches: Vec<&[C::Item]> = Vec::with_capacity(batch.ancestor_items.len() + 1);
@@ -512,7 +512,7 @@ where
         }
 
         self.merkle.apply_batch(&batch.inner)?;
-        assert_eq!(*self.merkle.leaves(), self.journal.size().await);
+        assert_eq!(*self.merkle.leaves(), self.journal.size());
         Ok(())
     }
 
@@ -544,7 +544,7 @@ where
     ) -> Result<(Location<F>, bool), Error<F>> {
         if self.merkle.size() == 0 {
             // DB is empty, nothing to prune.
-            return Ok((Location::new(self.reader().await.bounds().start), false));
+            return Ok((Location::new(self.reader().bounds().start), false));
         }
 
         // Sync the Merkle structure before pruning the journal, otherwise its last element could
@@ -553,7 +553,7 @@ where
         self.merkle.sync().await?;
 
         let journal_pruned = self.journal.prune(*prune_loc).await?;
-        let bounds = self.reader().await.bounds();
+        let bounds = self.reader().bounds();
         let boundary = Location::new(bounds.start);
         let merkle_boundary = self.merkle.bounds().start;
 
@@ -593,7 +593,7 @@ where
         max_ops: NonZeroU64,
         inactive_peaks: usize,
     ) -> Result<(Proof<F, H::Digest>, Vec<C::Item>), Error<F>> {
-        self.historical_proof(self.size().await, start_loc, max_ops, inactive_peaks)
+        self.historical_proof(self.size(), start_loc, max_ops, inactive_peaks)
             .await
     }
 
@@ -616,7 +616,7 @@ where
         max_ops: NonZeroU64,
         inactive_peaks: usize,
     ) -> Result<(Proof<F, H::Digest>, Vec<C::Item>), Error<F>> {
-        let reader = self.journal.reader().await;
+        let reader = self.journal.reader();
         let bounds = reader.bounds();
 
         if *historical_leaves > bounds.end {
@@ -737,12 +737,12 @@ where
 {
     type Item = C::Item;
 
-    async fn reader(&self) -> impl Reader<Item = C::Item> + '_ {
-        self.journal.reader().await
+    fn reader(&self) -> impl Reader<Item = C::Item> + '_ {
+        self.journal.reader()
     }
 
-    async fn size(&self) -> u64 {
-        self.journal.size().await
+    fn size(&self) -> u64 {
+        self.journal.size()
     }
 }
 
@@ -762,7 +762,7 @@ where
 
     async fn prune(&mut self, min_position: u64) -> Result<bool, JournalError> {
         let prune_to = {
-            let reader = self.journal.reader().await;
+            let reader = self.journal.reader();
             let bounds = reader.bounds();
             min_position.min(bounds.end)
         };
@@ -822,7 +822,6 @@ where
     pub(crate) async fn read(&self, loc: Location<F>) -> Result<C::Item, Error<F>> {
         self.journal
             .reader()
-            .await
             .read(*loc)
             .await
             .map_err(Error::Journal)
@@ -1035,7 +1034,7 @@ mod tests {
     async fn test_new_creates_empty_journal_inner<F: Family + PartialEq>(context: Context) {
         let journal = create_empty_journal::<F>(context, "new-empty").await;
 
-        let bounds = journal.reader().await.bounds();
+        let bounds = journal.reader().bounds();
         assert_eq!(bounds.end, 0);
         assert_eq!(bounds.start, 0);
         assert!(bounds.is_empty());
@@ -1179,7 +1178,7 @@ mod tests {
 
         // Don't sync - these are uncommitted
         // After alignment, they should be discarded
-        let size_before = journal.size().await;
+        let size_before = journal.size();
         assert_eq!(size_before, 20);
 
         // Drop and recreate to simulate restart (which calls align internally)
@@ -1188,7 +1187,7 @@ mod tests {
         let journal = create_empty_journal::<F>(context.child("second"), "mismatched").await;
 
         // Uncommitted operations should be gone
-        assert_eq!(journal.size().await, 0);
+        assert_eq!(journal.size(), 0);
     }
 
     #[test_traced("INFO")]
@@ -1414,13 +1413,13 @@ mod tests {
             for i in 6..10 {
                 journal.append(&create_operation::<F>(i)).await.unwrap();
             }
-            assert_eq!(journal.size().await, 10);
+            assert_eq!(journal.size(), 10);
 
             journal.rewind(2).await.unwrap();
-            assert_eq!(journal.size().await, 2);
+            assert_eq!(journal.size(), 2);
             assert_eq!(journal.merkle.leaves(), 2);
             assert_eq!(journal.merkle.size(), 3);
-            let bounds = journal.reader().await.bounds();
+            let bounds = journal.reader().bounds();
             assert_eq!(bounds.start, 0);
             assert!(!bounds.is_empty());
 
@@ -1430,10 +1429,10 @@ mod tests {
             ));
 
             journal.rewind(0).await.unwrap();
-            assert_eq!(journal.size().await, 0);
+            assert_eq!(journal.size(), 0);
             assert_eq!(journal.merkle.leaves(), 0);
             assert_eq!(journal.merkle.size(), 0);
-            let bounds = journal.reader().await.bounds();
+            let bounds = journal.reader().bounds();
             assert_eq!(bounds.start, 0);
             assert!(bounds.is_empty());
 
@@ -1442,14 +1441,14 @@ mod tests {
                 journal.append(&create_operation::<F>(i)).await.unwrap();
             }
             journal.prune(Location::<F>::new(100)).await.unwrap();
-            assert_eq!(journal.reader().await.bounds().start, 98);
+            assert_eq!(journal.reader().bounds().start, 98);
             let res = journal.rewind(97).await;
             assert!(matches!(
                 res,
                 Err(Error::Journal(JournalError::ItemPruned(97)))
             ));
             journal.rewind(98).await.unwrap();
-            let bounds = journal.reader().await.bounds();
+            let bounds = journal.reader().bounds();
             assert_eq!(bounds.end, 98);
             assert_eq!(journal.merkle.leaves(), 98);
             assert_eq!(bounds.start, 98);
@@ -1474,17 +1473,17 @@ mod tests {
     async fn test_apply_op_and_read_operations_inner<F: Family + PartialEq>(context: Context) {
         let mut journal = create_empty_journal::<F>(context, "apply_op").await;
 
-        assert_eq!(journal.size().await, 0);
+        assert_eq!(journal.size(), 0);
 
         // Add 50 operations
         let expected_ops: Vec<_> = (0..50).map(|i| create_operation::<F>(i as u8)).collect();
         for (i, op) in expected_ops.iter().enumerate() {
             let loc = journal.append(op).await.unwrap();
             assert_eq!(loc, Location::<F>::new(i as u64));
-            assert_eq!(journal.size().await, (i + 1) as u64);
+            assert_eq!(journal.size(), (i + 1) as u64);
         }
 
-        assert_eq!(journal.size().await, 50);
+        assert_eq!(journal.size(), 50);
 
         // Verify all operations can be read back correctly
         journal.sync().await.unwrap();
@@ -1618,7 +1617,7 @@ mod tests {
     ) {
         let journal = create_journal_with_ops::<F>(context, "read_all", 50).await;
 
-        assert_eq!(journal.size().await, 50);
+        assert_eq!(journal.size(), 50);
 
         // Verify all operations can be read back and match expected values
         for i in 0..50 {
@@ -1665,7 +1664,7 @@ mod tests {
         // Reopen and verify the operations persisted
         drop(journal);
         let journal = create_empty_journal::<F>(context.child("second"), "close_pending").await;
-        assert_eq!(journal.size().await, 21);
+        assert_eq!(journal.size(), 21);
 
         // Verify all operations can be read back
         for (i, expected_op) in expected_ops.iter().enumerate() {
@@ -1750,7 +1749,7 @@ mod tests {
         let actual = journal.prune(requested).await.unwrap();
 
         // Actual boundary should match bounds.start
-        let bounds = journal.reader().await.bounds();
+        let bounds = journal.reader().bounds();
         assert!(!bounds.is_empty());
         assert_eq!(actual, bounds.start);
 
@@ -1787,7 +1786,7 @@ mod tests {
             .unwrap();
         assert!(pruned);
 
-        let item_boundary = journal.reader().await.bounds().start;
+        let item_boundary = journal.reader().bounds().start;
         let merkle_boundary = journal.merkle.bounds().start;
         assert_eq!(Location::<F>::new(item_boundary), merkle_boundary);
         assert!(merkle_boundary > Location::<F>::new(0));
@@ -1796,7 +1795,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!pruned);
-        assert_eq!(journal.reader().await.bounds().start, item_boundary);
+        assert_eq!(journal.reader().bounds().start, item_boundary);
         assert_eq!(journal.merkle.bounds().start, merkle_boundary);
     }
 
@@ -1822,9 +1821,9 @@ mod tests {
             .unwrap();
         journal.sync().await.unwrap();
 
-        let count_before = journal.size().await;
+        let count_before = journal.size();
         journal.prune(Location::<F>::new(50)).await.unwrap();
-        let count_after = journal.size().await;
+        let count_after = journal.size();
 
         assert_eq!(count_before, count_after);
     }
@@ -1845,12 +1844,12 @@ mod tests {
     async fn test_bounds_empty_and_pruned_inner<F: Family + PartialEq>(context: Context) {
         // Test empty journal
         let journal = create_empty_journal::<F>(context.child("empty"), "oldest").await;
-        assert!(journal.reader().await.bounds().is_empty());
+        assert!(journal.reader().bounds().is_empty());
         journal.destroy().await.unwrap();
 
         // Test no pruning
         let journal = create_journal_with_ops::<F>(context.child("no_prune"), "oldest", 100).await;
-        let bounds = journal.reader().await.bounds();
+        let bounds = journal.reader().bounds();
         assert!(!bounds.is_empty());
         assert_eq!(bounds.start, 0);
         journal.destroy().await.unwrap();
@@ -1867,7 +1866,7 @@ mod tests {
         let pruned_boundary = journal.prune(Location::<F>::new(50)).await.unwrap();
 
         // Should match the pruned boundary (may be <= 50 due to section alignment)
-        let bounds = journal.reader().await.bounds();
+        let bounds = journal.reader().bounds();
         assert!(!bounds.is_empty());
         assert_eq!(bounds.start, pruned_boundary);
         // Should be <= requested location (50)
@@ -1891,12 +1890,12 @@ mod tests {
     async fn test_bounds_start_after_prune_inner<F: Family + PartialEq>(context: Context) {
         // Test empty journal
         let journal = create_empty_journal::<F>(context.child("empty"), "boundary").await;
-        assert_eq!(journal.reader().await.bounds().start, 0);
+        assert_eq!(journal.reader().bounds().start, 0);
 
         // Test no pruning
         let journal =
             create_journal_with_ops::<F>(context.child("no_prune"), "boundary", 100).await;
-        assert_eq!(journal.reader().await.bounds().start, 0);
+        assert_eq!(journal.reader().bounds().start, 0);
 
         // Test after pruning
         let mut journal =
@@ -1909,7 +1908,7 @@ mod tests {
 
         let pruned_boundary = journal.prune(Location::<F>::new(50)).await.unwrap();
 
-        assert_eq!(journal.reader().await.bounds().start, pruned_boundary);
+        assert_eq!(journal.reader().bounds().start, pruned_boundary);
     }
 
     #[test_traced("INFO")]
@@ -1937,7 +1936,7 @@ mod tests {
         let pruned_boundary = journal.prune(Location::<F>::new(25)).await.unwrap();
 
         // Verify Merkle and journal remain in sync
-        let bounds = journal.reader().await.bounds();
+        let bounds = journal.reader().bounds();
         assert!(!bounds.is_empty());
         assert_eq!(pruned_boundary, bounds.start);
 
@@ -1945,7 +1944,7 @@ mod tests {
         assert!(pruned_boundary <= Location::<F>::new(25));
 
         // Verify operation count is unchanged
-        assert_eq!(journal.size().await, 51);
+        assert_eq!(journal.size(), 51);
     }
 
     #[test_traced("INFO")]
@@ -2004,7 +2003,7 @@ mod tests {
     ) {
         let journal = create_journal_with_ops::<F>(context, "proof_limit", 50).await;
 
-        let size = journal.size().await;
+        let size = journal.size();
         let (proof, ops) = journal
             .historical_proof(size, Location::<F>::new(0), NZU64!(20), 0)
             .await
@@ -2050,7 +2049,7 @@ mod tests {
     ) {
         let journal = create_journal_with_ops::<F>(context, "proof_end", 50).await;
 
-        let size = journal.size().await;
+        let size = journal.size();
         // Request proof starting near the end
         let (proof, ops) = journal
             .historical_proof(size, Location::<F>::new(40), NZU64!(20), 0)
@@ -2126,7 +2125,7 @@ mod tests {
     ) {
         let journal = create_journal_with_ops::<F>(context, "proof_start_oob", 5).await;
 
-        let size = journal.size().await;
+        let size = journal.size();
         // Request proof starting at size (should fail)
         let result = journal.historical_proof(size, size, NZU64!(1), 0).await;
 
@@ -2160,7 +2159,7 @@ mod tests {
         // Capture root at historical state
         let hasher = StandardHasher::new(ForwardFold);
         let historical_root = journal_root(&journal);
-        let historical_size = journal.size().await;
+        let historical_size = journal.size();
 
         // Add more operations after the historical state
         for i in 50..100 {
@@ -2219,7 +2218,7 @@ mod tests {
         let pruned_boundary = journal.prune(Location::<F>::new(25)).await.unwrap();
 
         // Try to get proof starting at a location before the pruned boundary
-        let size = journal.size().await;
+        let size = journal.size();
         let start_loc = Location::<F>::new(0);
         if start_loc < pruned_boundary {
             let result = journal
@@ -2251,14 +2250,14 @@ mod tests {
     async fn test_replay_operations_inner<F: Family + PartialEq>(context: Context) {
         // Test empty journal
         let journal = create_empty_journal::<F>(context.child("empty"), "replay").await;
-        let reader = journal.reader().await;
+        let reader = journal.reader();
         let stream = reader.replay(NZUsize!(10), 0).await.unwrap();
         futures::pin_mut!(stream);
         assert!(stream.next().await.is_none());
 
         // Test replaying all operations
         let journal = create_journal_with_ops::<F>(context.child("with_ops"), "replay", 50).await;
-        let reader = journal.reader().await;
+        let reader = journal.reader();
         let stream = reader.replay(NZUsize!(100), 0).await.unwrap();
         futures::pin_mut!(stream);
 
@@ -2286,7 +2285,7 @@ mod tests {
     /// Verify replay() starting from a middle location.
     async fn test_replay_from_middle_inner<F: Family + PartialEq>(context: Context) {
         let journal = create_journal_with_ops::<F>(context, "replay_middle", 50).await;
-        let reader = journal.reader().await;
+        let reader = journal.reader();
         let stream = reader.replay(NZUsize!(100), 25).await.unwrap();
         futures::pin_mut!(stream);
 
@@ -2345,7 +2344,7 @@ mod tests {
 
         // Journal should now match the applied batch's root.
         assert_eq!(journal_root(&journal), expected_root);
-        assert_eq!(*journal.size().await, 11);
+        assert_eq!(*journal.size(), 11);
     }
 
     #[test_traced("INFO")]
@@ -2382,7 +2381,7 @@ mod tests {
         drop(merkleized_a);
 
         assert_eq!(journal_root(&journal), expected_root);
-        assert_eq!(*journal.size().await, 12);
+        assert_eq!(*journal.size(), 12);
 
         // Verify both items were appended correctly.
         let read_a = journal.read(Location::<F>::new(10)).await.unwrap();
@@ -2415,7 +2414,7 @@ mod tests {
         let batch_a = journal.new_batch().add(op_a.clone());
         let merkleized_a = journal.merkle.with_mem(|mem| batch_a.merkleize(mem));
         journal.apply_batch(&merkleized_a).await.unwrap();
-        assert_eq!(*journal.size().await, 11);
+        assert_eq!(*journal.size(), 11);
 
         // Apply batch B (built on top of the committed A).
         let batch_b = journal.new_batch().add(op_b.clone());
@@ -2424,7 +2423,7 @@ mod tests {
         journal.apply_batch(&merkleized_b).await.unwrap();
 
         assert_eq!(journal_root(&journal), expected_root);
-        assert_eq!(*journal.size().await, 12);
+        assert_eq!(*journal.size(), 12);
 
         // Verify both items were appended correctly.
         let read_a = journal.read(Location::<F>::new(10)).await.unwrap();
@@ -2459,7 +2458,7 @@ mod tests {
         // Apply A -- should succeed.
         journal.apply_batch(&merkleized_a).await.unwrap();
         let expected_root = journal_root(&journal);
-        let expected_size = journal.size().await;
+        let expected_size = journal.size();
 
         // Apply B -- should fail (stale).
         let result = journal.apply_batch(&merkleized_b).await;
@@ -2473,7 +2472,7 @@ mod tests {
 
         // The stale batch must not mutate the journal or desync it from the Merkle.
         assert_eq!(journal_root(&journal), expected_root);
-        assert_eq!(journal.size().await, expected_size);
+        assert_eq!(journal.size(), expected_size);
         let (_, ops) = journal
             .proof(Location::<F>::new(0), NZU64!(1), 0)
             .await
@@ -2545,7 +2544,7 @@ mod tests {
         journal.apply_batch(&child).await.unwrap();
 
         assert_eq!(journal_root(&journal), expected_root);
-        assert_eq!(*journal.size().await, 2);
+        assert_eq!(*journal.size(), 2);
     }
 
     #[test_traced("INFO")]
@@ -2673,7 +2672,7 @@ mod tests {
         journal.apply_batch(&child).await.unwrap();
 
         // All 8 items (2 base + 3 + 2 + 1) should be present.
-        assert_eq!(*journal.size().await, 8);
+        assert_eq!(*journal.size(), 8);
 
         // Verify the actual items at each location.
         let (_, ops) = journal
@@ -2752,9 +2751,9 @@ mod tests {
         journal.apply_batch(&merkleized).await.unwrap();
 
         assert_eq!(journal_root(&journal), expected_root);
-        assert_eq!(*journal.size().await, 7);
+        assert_eq!(*journal.size(), 7);
 
-        let reader = journal.reader().await;
+        let reader = journal.reader();
         assert_eq!(reader.read(5).await.unwrap(), ops[0]);
         assert_eq!(reader.read(6).await.unwrap(), ops[1]);
     }
@@ -2791,7 +2790,7 @@ mod tests {
         journal.apply_batch(&c).await.unwrap();
 
         // All 3 items should be in the journal.
-        assert_eq!(*journal.size().await, 3);
+        assert_eq!(*journal.size(), 3);
 
         // Build a reference that applies all three sequentially.
         let mut reference =

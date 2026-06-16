@@ -1345,11 +1345,11 @@ impl<B: Blob, A: CodecFixedShared> replay::Source for TailReplayState<B, A> {
 impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
     type Item = A;
 
-    async fn reader(&self) -> impl super::Reader<Item = A> + '_ {
+    fn reader(&self) -> impl super::Reader<Item = A> + '_ {
         Self::reader(self)
     }
 
-    async fn size(&self) -> u64 {
+    fn size(&self) -> u64 {
         Self::size(self)
     }
 }

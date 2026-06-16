@@ -309,7 +309,7 @@ macro_rules! impl_current_sync_database {
                     return Ok(None);
                 }
 
-                let reader = Contiguous::reader(journal).await;
+                let reader = Contiguous::reader(journal);
                 let bounds = reader.bounds();
                 if Location::new(bounds.start) > target.range.start()
                     || Location::new(bounds.end) != target.range.end()

@@ -89,13 +89,13 @@ pub trait Contiguous: Send + Sync {
     ///
     /// Any position within `reader.bounds()` remains readable for the
     /// reader's lifetime (see [Reader]).
-    fn reader(&self) -> impl Future<Output = impl Reader<Item = Self::Item> + '_> + Send;
+    fn reader(&self) -> impl Reader<Item = Self::Item> + '_;
 
     /// Return the total number of items that have been appended to the journal.
     ///
     /// This count is NOT affected by pruning. The next appended item will receive this
     /// position as its value. Equivalent to [`Reader::bounds`]`.end`.
-    fn size(&self) -> impl Future<Output = u64> + Send;
+    fn size(&self) -> u64;
 }
 
 /// Items to append via [`Mutable::append_many`].
@@ -161,7 +161,7 @@ pub trait Mutable: Contiguous + Send + Sync {
             if items.is_empty() {
                 return Err(Error::EmptyAppend);
             }
-            let mut last_pos = self.size().await;
+            let mut last_pos = self.size();
             match items {
                 Many::Flat(items) => {
                     for item in items {
@@ -266,7 +266,7 @@ pub trait Mutable: Contiguous + Send + Sync {
     {
         async move {
             let (bounds, rewind_size) = {
-                let reader = self.reader().await;
+                let reader = self.reader();
                 let bounds = reader.bounds();
                 let mut rewind_size = bounds.end;
 

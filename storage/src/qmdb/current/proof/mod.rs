@@ -282,7 +282,7 @@ impl<F: Graftable, D: Digest> RangeProof<F, D> {
         .await?;
 
         // Collect the operations necessary to verify the proof.
-        let reader = log.reader().await;
+        let reader = log.reader();
         let futures = (*request.start_loc..*end_loc)
             .map(|i| reader.read(i))
             .collect::<Vec<_>>();

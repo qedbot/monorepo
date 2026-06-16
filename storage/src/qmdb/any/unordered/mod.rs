@@ -39,7 +39,7 @@ where
         // Collect to avoid holding a borrow across await points (rust-lang/rust#100013).
         let locs: Vec<Location<F>> = self.snapshot.get(key).copied().collect();
 
-        let reader = self.log.reader().await;
+        let reader = self.log.reader();
         for loc in locs {
             let op = reader.read(*loc).await?;
             match &op {

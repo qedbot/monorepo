@@ -1144,7 +1144,7 @@ where
 
         // Resolve existing keys.
         let locations = m.gather_existing_locations(&mutations, db, false);
-        let reader = db.log.reader().await;
+        let reader = db.log.reader();
         let results = m.read_ops(&locations, &[], &reader).await?;
 
         // Generate user mutation operations.
@@ -1362,7 +1362,7 @@ where
 
         // Resolve existing keys.
         let locations = m.gather_existing_locations(&mutations, db, true);
-        let reader = db.log.reader().await;
+        let reader = db.log.reader();
 
         // Classify mutations into deleted, created, updated. `next_candidates` and
         // `prev_candidates` are built as unsorted `Vec`s here and sorted+deduped once below,
@@ -1991,7 +1991,7 @@ where
         // Return range of operations that were written to the log.
         let end_loc = Location::new(*self.last_commit_loc + 1);
         let range = start_loc..end_loc;
-        self.update_metrics().await;
+        self.update_metrics();
         self.metrics
             .operations
             .operations_applied
@@ -2836,7 +2836,7 @@ mod tests {
 
             // read_ops should resolve all three sources correctly while preserving order and
             // duplicates across the disk-backed subset.
-            let reader = db.log.reader().await;
+            let reader = db.log.reader();
             let ops = merkleizer
                 .read_ops(
                     &[current_loc, committed_loc, parent_loc, committed_loc],
