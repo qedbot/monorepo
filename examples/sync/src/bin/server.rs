@@ -222,11 +222,7 @@ where
     // Get the current database state
     let (root, sync_boundary, size) = {
         let database = state.database.read().await;
-        (
-            database.root(),
-            database.sync_boundary().await,
-            database.size(),
-        )
+        (database.root(), database.sync_boundary(), database.size())
     };
     let response = wire::GetSyncTargetResponse::<Key> {
         request_id: request.request_id,
@@ -562,7 +558,7 @@ where
 
     // Display database state
     let size = database.size();
-    let sync_boundary = database.sync_boundary().await;
+    let sync_boundary = database.sync_boundary();
     let root = database.root();
     info!(size = ?size, sync_boundary = ?sync_boundary, root = %format_root(&root), "{} database ready", DB::name());
 

@@ -178,7 +178,7 @@ pub trait Syncable: ExampleDatabase {
     ///
     /// Callers constructing a sync target should use this value (or any earlier retained
     /// location) as the `range.start`.
-    fn sync_boundary(&self) -> impl Future<Output = Location<Self::Family>> + Send;
+    fn sync_boundary(&self) -> Location<Self::Family>;
 
     /// Get historical proof and operations.
     fn historical_proof(
