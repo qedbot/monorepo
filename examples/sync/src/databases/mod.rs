@@ -172,7 +172,7 @@ pub trait ExampleDatabase: Sized {
 #[allow(clippy::type_complexity)]
 pub trait Syncable: ExampleDatabase {
     /// Get the total number of operations in the database (including pruned operations).
-    fn size(&self) -> impl Future<Output = Location<Self::Family>> + Send;
+    fn size(&self) -> Location<Self::Family>;
 
     /// Get the most recent location from which this database can safely be synced.
     ///
@@ -212,7 +212,7 @@ pub trait CompactSyncable: ExampleDatabase {
     /// Full databases implement this so they can act as compact-sync sources, and compact-storage
     /// databases implement it so compact nodes can sync from each other. The client still
     /// materializes into compact storage in both cases.
-    fn target(&self) -> impl Future<Output = compact::Target<Self::Family, Key>> + Send;
+    fn target(&self) -> compact::Target<Self::Family, Key>;
 }
 
 #[cfg(test)]

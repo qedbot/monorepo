@@ -498,7 +498,7 @@ pub trait BitmapPrunedBits {
     fn get_bit(&self, index: u64) -> bool;
 
     /// Returns the position of the oldest retained bit.
-    fn oldest_retained(&self) -> impl core::future::Future<Output = u64> + Send;
+    fn oldest_retained(&self) -> u64;
 }
 
 #[cfg(test)]
