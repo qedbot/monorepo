@@ -135,6 +135,10 @@ where
     S: CertificateScheme,
     E: elector::Elector<S>,
 {
+    fn term_length(&self) -> TermLength {
+        self.inner.term_length()
+    }
+
     fn elect(
         &self,
         round: Round,

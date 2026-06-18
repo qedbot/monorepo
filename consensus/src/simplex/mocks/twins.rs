@@ -323,6 +323,10 @@ where
     S: Scheme,
     E: Elected<S>,
 {
+    fn term_length(&self) -> TermLength {
+        self.term_length
+    }
+
     fn elect(&self, round: Round, certificate: Option<&S::Certificate>) -> Participant {
         let idx = term_index(round.view(), self.term_length);
         if let Some(&leader) = self.round_leaders.get(idx) {

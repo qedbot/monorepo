@@ -84,6 +84,12 @@ pub trait Config<S: Scheme>: Clone + Default + Send + 'static {
 /// can use the certificate to derive randomness (like [`RandomElector`]) or
 /// ignore it entirely (like [`RoundRobinElector`]).
 pub trait Elector<S: Scheme>: Clone + Send + 'static {
+    /// Returns the term length this elector was built with.
+    ///
+    /// Callers that need term arithmetic should use this value so leader
+    /// election and protocol term handling stay aligned.
+    fn term_length(&self) -> TermLength;
+
     /// Selects the leader for the given round.
     ///
     /// This method **must** be a pure function given the elector's initialization state.
@@ -162,6 +168,10 @@ pub struct RoundRobinElector<S: Scheme> {
 }
 
 impl<S: Scheme> Elector<S> for RoundRobinElector<S> {
+    fn term_length(&self) -> TermLength {
+        self.term_length
+    }
+
     fn elect(&self, round: Round, _certificate: Option<&S::Certificate>) -> Participant {
         // In order to get a stable leader, use the 1-based index of the term
         let term_idx = round.view().term_index(self.term_length);
@@ -250,6 +260,10 @@ where
     P: PublicKey,
     V: Variant,
 {
+    fn term_length(&self) -> TermLength {
+        TermLength::ONE
+    }
+
     fn elect(
         &self,
         round: Round,

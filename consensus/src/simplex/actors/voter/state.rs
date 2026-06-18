@@ -180,10 +180,10 @@ impl<E: Clock + CryptoRngCore + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: D
         let timeouts = context.family("timeouts", "timed out views");
         let nullifications = context.family("nullifications", "nullifications");
 
-        // Build elector with participants
         let elector = cfg
             .elector
             .build(cfg.scheme.participants(), cfg.term_length);
+        let term_length = elector.term_length();
 
         Self {
             context,
@@ -194,7 +194,7 @@ impl<E: Clock + CryptoRngCore + Metrics, S: Scheme<D>, L: ElectorConfig<S>, D: D
             leader_timeout: cfg.leader_timeout,
             certification_timeout: cfg.certification_timeout,
             timeout_retry: cfg.timeout_retry,
-            term_length: cfg.term_length,
+            term_length,
             finalization_timeout: cfg.finalization_timeout,
             view: GENESIS_VIEW,
             last_finalized: GENESIS_VIEW,
