@@ -54,23 +54,7 @@ enum ProtectedCrc {
     Second,
 }
 
-/// Describes the state of the underlying blob with respect to the buffer.
-#[derive(Clone)]
-struct BlobState<B: Blob> {
-    blob: B,
-
-    /// The page where the next appended byte will be written to.
-    current_page: u64,
-
-    /// The state of the partial page in the blob. If it was written due to a sync call, then this
-    /// will contain its CRC record.
-    partial_page_state: Option<Checksum>,
-
-    /// Whether prior plain writes or resizes must be made durable by a full sync.
-    needs_sync: bool,
-}
-
-impl<B: Blob> BlobState<B> {
+impl<B: Blob> Writer<B> {
     /// Write bytes to the underlying blob and mark them as needing sync.
     async fn write_at(&mut self, offset: u64, bufs: impl Into<IoBufs> + Send) -> Result<(), Error> {
         self.blob.write_at(offset, bufs).await?;
@@ -89,7 +73,7 @@ impl<B: Blob> BlobState<B> {
     ) -> Result<(), Error> {
         if self.needs_sync {
             self.write_at(offset, bufs).await?;
-            self.sync().await
+            self.sync_blob().await
         } else {
             // If `write_at_sync` fails, a later sync must not treat the drained
             // buffer as durable.
@@ -115,14 +99,14 @@ impl<B: Blob> BlobState<B> {
     }
 
     /// Resize the underlying blob and mark it as needing sync.
-    async fn resize(&mut self, len: u64) -> Result<(), Error> {
+    async fn resize_blob(&mut self, len: u64) -> Result<(), Error> {
         self.blob.resize(len).await?;
         self.needs_sync = true;
         Ok(())
     }
 
     /// Sync the underlying blob if there are unsynced mutations.
-    async fn sync(&mut self) -> Result<(), Error> {
+    async fn sync_blob(&mut self) -> Result<(), Error> {
         if !self.needs_sync {
             return Ok(());
         }
@@ -199,36 +183,23 @@ impl<B: Blob> Writer<B> {
         let capacity = adjusted_capacity(capacity, cache_ref.page_size());
         let needs_sync = !invalid_data_found; // ensure pending writes on the wrapped blob are synced
 
-        let (blob_state, partial_data) = match partial_page_state {
-            Some((partial_page, crc_record)) => (
-                BlobState {
-                    blob,
-                    current_page: pages - 1,
-                    partial_page_state: Some(crc_record),
-                    needs_sync,
-                },
-                Some(partial_page),
-            ),
-            None => (
-                BlobState {
-                    blob,
-                    current_page: pages,
-                    partial_page_state: None,
-                    needs_sync,
-                },
-                None,
-            ),
+        let (current_page, partial_page_state, partial_data) = match partial_page_state {
+            Some((partial_page, crc_record)) => (pages - 1, Some(crc_record), Some(partial_page)),
+            None => (pages, None, None),
         };
 
         let buffer = Buffer::from(
-            blob_state.current_page * cache_ref.page_size(),
+            current_page * cache_ref.page_size(),
             partial_data.unwrap_or_default(),
             capacity,
             cache_ref.pool().clone(),
         );
 
         Ok(Self {
-            blob_state,
+            blob,
+            current_page,
+            partial_page_state,
+            needs_sync,
             id: cache_ref.next_id(),
             cache_ref,
             buffer,
@@ -368,7 +339,7 @@ impl<B: Blob> Writer<B> {
         self.append_full_pages(&bulk, None, &mut physical_pages);
 
         debug_assert!(
-            self.blob_state.partial_page_state.is_none(),
+            self.partial_page_state.is_none(),
             "an empty tip implies no partial page state"
         );
 
@@ -388,7 +359,7 @@ impl<B: Blob> Writer<B> {
         // The suffix (less than one page) is copied: a sub-page tip is never drained by flush,
         // so seeding it with a view of `buf` would pin the entire backing allocation until the
         // next append to this blob (or forever, if there is none).
-        self.blob_state.current_page += (bulk_len / logical_page_size) as u64;
+        self.current_page += (bulk_len / logical_page_size) as u64;
         let suffix = buf.slice(fill + bulk_len..);
         let suffix = if suffix.is_empty() {
             suffix
@@ -401,15 +372,13 @@ impl<B: Blob> Writer<B> {
 
         // Make sure the buffer offset and underlying blob agree on the state of the tip.
         assert_eq!(
-            self.blob_state.current_page * self.cache_ref.page_size(),
+            self.current_page * self.cache_ref.page_size(),
             self.buffer.offset
         );
 
         let physical_page_size = logical_page_size as u64 + CHECKSUM_SIZE;
         let write_at_offset = boundary / logical_page_size as u64 * physical_page_size;
-        self.blob_state
-            .write_at(write_at_offset, physical_pages)
-            .await?;
+        self.write_at(write_at_offset, physical_pages).await?;
 
         Ok(offset)
     }
@@ -431,7 +400,7 @@ impl<B: Blob> Writer<B> {
         write_partial_page: bool,
         sync: bool,
     ) -> Result<bool, Error> {
-        let old_partial_page_state = self.blob_state.partial_page_state.clone();
+        let old_partial_page_state = self.partial_page_state.clone();
 
         // Prepare the *physical* pages corresponding to the data in the buffer.
         // Pass the old partial page state so the CRC record is constructed correctly.
@@ -479,10 +448,8 @@ impl<B: Blob> Writer<B> {
             assert_eq!(remaining, 0, "cached full-page prefix must be page-aligned");
         }
 
-        let blob_state = &mut self.blob_state;
-
         let physical_page_size = logical_page_size + CHECKSUM_SIZE as usize;
-        let write_at_offset = blob_state.current_page * physical_page_size as u64;
+        let write_at_offset = self.current_page * physical_page_size as u64;
 
         // Identify protected regions based on the OLD partial page state.
         let protected_regions = Self::identify_protected_regions(old_partial_page_state.as_ref());
@@ -490,14 +457,11 @@ impl<B: Blob> Writer<B> {
         // Update state before writing. This may appear to risk data loss if writes fail,
         // but write failures are fatal per this codebase's design - callers must not use
         // the blob after any mutable method returns an error.
-        blob_state.current_page += pages_to_cache as u64;
-        blob_state.partial_page_state = partial_page_state;
+        self.current_page += pages_to_cache as u64;
+        self.partial_page_state = partial_page_state;
 
         // Make sure the buffer offset and underlying blob agree on the state of the tip.
-        assert_eq!(
-            blob_state.current_page * self.cache_ref.page_size(),
-            new_offset
-        );
+        assert_eq!(self.current_page * self.cache_ref.page_size(), new_offset);
 
         // Write the physical pages to the blob.
         // If there are protected regions in the first page, we need to write around them.
@@ -514,13 +478,12 @@ impl<B: Blob> Writer<B> {
                     let _ = physical_pages.split_to(prefix_len);
                     let first_payload = physical_pages.split_to(logical_page_size - prefix_len);
                     let has_second_write = physical_pages.len() > CHECKSUM_SLOT_SIZE;
-                    blob_state
-                        .write_at_maybe_sync(
-                            write_at_offset + prefix_len as u64,
-                            first_payload,
-                            sync && !has_second_write,
-                        )
-                        .await?;
+                    self.write_at_maybe_sync(
+                        write_at_offset + prefix_len as u64,
+                        first_payload,
+                        sync && !has_second_write,
+                    )
+                    .await?;
                     if !has_second_write {
                         return Ok(sync);
                     }
@@ -532,13 +495,12 @@ impl<B: Blob> Writer<B> {
                 // Write 2: second CRC of first page + all remaining pages [page_size+6..end].
                 if physical_pages.len() > CHECKSUM_SLOT_SIZE {
                     let _ = physical_pages.split_to(CHECKSUM_SLOT_SIZE);
-                    blob_state
-                        .write_at_maybe_sync(
-                            write_at_offset + (logical_page_size + CHECKSUM_SLOT_SIZE) as u64,
-                            physical_pages,
-                            sync && !has_first_write,
-                        )
-                        .await?;
+                    self.write_at_maybe_sync(
+                        write_at_offset + (logical_page_size + CHECKSUM_SLOT_SIZE) as u64,
+                        physical_pages,
+                        sync && !has_first_write,
+                    )
+                    .await?;
                     if !has_first_write {
                         return Ok(sync);
                     }
@@ -560,13 +522,12 @@ impl<B: Blob> Writer<B> {
                     let _ = physical_pages.split_to(prefix_len);
                     let first_payload = physical_pages.split_to(first_crc_end - prefix_len);
                     let has_second_write = physical_pages.len() > skip;
-                    blob_state
-                        .write_at_maybe_sync(
-                            write_at_offset + prefix_len as u64,
-                            first_payload,
-                            sync && !has_second_write,
-                        )
-                        .await?;
+                    self.write_at_maybe_sync(
+                        write_at_offset + prefix_len as u64,
+                        first_payload,
+                        sync && !has_second_write,
+                    )
+                    .await?;
                     if !has_second_write {
                         return Ok(sync);
                     }
@@ -578,13 +539,12 @@ impl<B: Blob> Writer<B> {
                 // Write 2: all remaining pages (if any) [physical_page_size..end].
                 if physical_pages.len() > skip {
                     let _ = physical_pages.split_to(skip);
-                    blob_state
-                        .write_at_maybe_sync(
-                            write_at_offset + physical_page_size as u64,
-                            physical_pages,
-                            sync && !has_first_write,
-                        )
-                        .await?;
+                    self.write_at_maybe_sync(
+                        write_at_offset + physical_page_size as u64,
+                        physical_pages,
+                        sync && !has_first_write,
+                    )
+                    .await?;
                     if !has_first_write {
                         return Ok(sync);
                     }
@@ -594,8 +554,7 @@ impl<B: Blob> Writer<B> {
             }
             None => {
                 // No protected regions, write everything in one operation
-                blob_state
-                    .write_at_maybe_sync(write_at_offset, physical_pages, sync)
+                self.write_at_maybe_sync(write_at_offset, physical_pages, sync)
                     .await?;
                 Ok(sync)
             }
@@ -714,10 +673,7 @@ impl<B: Blob> Writer<B> {
         // Slow path: read only the ranges that had cache misses, concurrently.
         let mut reads = cache_ranges
             .iter_mut()
-            .map(|(item_buf, offset)| {
-                self.cache_ref
-                    .read(&self.blob_state.blob, self.id, item_buf, *offset)
-            })
+            .map(|(item_buf, offset)| self.cache_ref.read(&self.blob, self.id, item_buf, *offset))
             .collect::<FuturesUnordered<_>>();
         while let Some(result) = reads.next().await {
             result?;
@@ -775,7 +731,7 @@ impl<B: Blob> Writer<B> {
         let uncached_len = remaining - cached;
         self.cache_ref
             .read(
-                &self.blob_state.blob,
+                &self.blob,
                 self.id,
                 &mut buf[cached..cached + uncached_len],
                 uncached_offset,
@@ -974,7 +930,7 @@ impl<B: Blob> Writer<B> {
 
     /// Durably rewrite a committed page to a shorter partial length.
     async fn sync_partial_page_shrink(
-        blob_state: &mut BlobState<B>,
+        &mut self,
         page: u64,
         logical_page_size: u64,
         new_len: u16,
@@ -1004,14 +960,12 @@ impl<B: Blob> Writer<B> {
             .checked_add(new_slot_start as u64)
             .ok_or(Error::OffsetOverflow)?;
         let staged_slot = Self::checksum_slot_bytes(0, new_crc);
-        blob_state
-            .write_at_sync(new_slot_offset, staged_slot.to_vec())
+        self.write_at_sync(new_slot_offset, staged_slot.to_vec())
             .await?;
 
         // Publish the new shrunken length. If a crash happens before the old slot is invalidated,
         // both slots may be valid, but recovery still chooses the old longer length.
-        blob_state
-            .write_at_sync(new_slot_offset, new_len.to_be_bytes().to_vec())
+        self.write_at_sync(new_slot_offset, new_len.to_be_bytes().to_vec())
             .await?;
 
         // Clear only the old slot's length bytes. Rewriting the whole footer here could tear across
@@ -1021,8 +975,7 @@ impl<B: Blob> Writer<B> {
             .checked_add(old_slot_start as u64)
             .ok_or(Error::OffsetOverflow)?;
         let len_size = std::mem::size_of::<u16>();
-        blob_state
-            .write_at_sync(old_slot_offset, vec![0u8; len_size])
+        self.write_at_sync(old_slot_offset, vec![0u8; len_size])
             .await?;
 
         let final_record = if new_slot_start == 0 {
@@ -1064,28 +1017,27 @@ impl<B: Blob> Writer<B> {
         let prefetch_pages = prefetch_pages.max(1); // At least 1 page
 
         // Compute both physical and logical blob sizes.
-        let (physical_blob_size, logical_blob_size) =
-            self.blob_state.partial_page_state.as_ref().map_or_else(
-                || {
-                    // All pages are full.
-                    let physical = physical_page_size * self.blob_state.current_page;
-                    let logical = logical_page_size * self.blob_state.current_page;
-                    (physical, logical)
-                },
-                |crc_record| {
-                    // There's a partial page with a checksum.
-                    let (partial_len, _) = crc_record.get_crc();
-                    let partial_len = partial_len as u64;
-                    // Physical: all pages including the partial one (which is padded to full size).
-                    let physical = physical_page_size * (self.blob_state.current_page + 1);
-                    // Logical: full pages before this + partial page's actual data length.
-                    let logical = logical_page_size * self.blob_state.current_page + partial_len;
-                    (physical, logical)
-                },
-            );
+        let (physical_blob_size, logical_blob_size) = self.partial_page_state.as_ref().map_or_else(
+            || {
+                // All pages are full.
+                let physical = physical_page_size * self.current_page;
+                let logical = logical_page_size * self.current_page;
+                (physical, logical)
+            },
+            |crc_record| {
+                // There's a partial page with a checksum.
+                let (partial_len, _) = crc_record.get_crc();
+                let partial_len = partial_len as u64;
+                // Physical: all pages including the partial one (which is padded to full size).
+                let physical = physical_page_size * (self.current_page + 1);
+                // Logical: full pages before this + partial page's actual data length.
+                let logical = logical_page_size * self.current_page + partial_len;
+                (physical, logical)
+            },
+        );
 
         let reader = PageReader::new(
-            self.blob_state.blob.clone(),
+            self.blob.clone(),
             physical_blob_size,
             logical_blob_size,
             prefetch_pages,
@@ -1113,11 +1065,11 @@ impl<B: Blob> Writer<B> {
         };
         debug_assert_eq!(
             size - partial_page.as_ref().map_or(0, |p| p.len() as u64),
-            self.blob_state.current_page * self.cache_ref.page_size(),
+            self.current_page * self.cache_ref.page_size(),
             "snapshot partial_offset must be page-aligned"
         );
         super::Sealed::new(
-            self.blob_state.blob.clone(),
+            self.blob.clone(),
             size,
             partial_page,
             self.cache_ref.clone(),
@@ -1141,7 +1093,7 @@ impl<B: Blob> Writer<B> {
 
         // Otherwise, the flush either had no bytes to write or used plain writes. Sync only if a
         // durability barrier is still pending.
-        self.blob_state.sync().await
+        self.sync_blob().await
     }
 
     /// Resize the blob to the provided logical `size`.
@@ -1194,15 +1146,13 @@ impl<B: Blob> Writer<B> {
         let tail_offset = full_pages
             .checked_mul(logical_page_size)
             .ok_or(Error::OffsetOverflow)?;
-        let current_physical_size = if self.blob_state.partial_page_state.is_some() {
-            self.blob_state
-                .current_page
+        let current_physical_size = if self.partial_page_state.is_some() {
+            self.current_page
                 .checked_add(1)
                 .and_then(|pages| pages.checked_mul(physical_page_size))
                 .ok_or(Error::OffsetOverflow)?
         } else {
-            self.blob_state
-                .current_page
+            self.current_page
                 .checked_mul(physical_page_size)
                 .ok_or(Error::OffsetOverflow)?
         };
@@ -1210,7 +1160,7 @@ impl<B: Blob> Writer<B> {
         // A logical shrink can leave the physical page count unchanged. Only real physical
         // resizes need to create a pending sync.
         if new_physical_size != current_physical_size {
-            self.blob_state.resize(new_physical_size).await?;
+            self.resize_blob(new_physical_size).await?;
         }
 
         // Evict cached pages at or beyond the new full-page boundary. The page at
@@ -1221,20 +1171,14 @@ impl<B: Blob> Writer<B> {
         self.cache_ref.invalidate_from(self.id, full_pages);
 
         if partial_bytes > 0 {
-            return Self::shrink_to_partial(
-                &mut self.buffer,
-                &mut self.blob_state,
-                full_pages,
-                partial_bytes,
-                logical_page_size,
-                tail_offset,
-            )
-            .await;
+            return self
+                .shrink_to_partial(full_pages, partial_bytes, logical_page_size, tail_offset)
+                .await;
         }
 
         // Shrink the blob to a page boundary, which requires no CRC-slot rewrite.
-        self.blob_state.partial_page_state = None;
-        self.blob_state.current_page = full_pages;
+        self.partial_page_state = None;
+        self.current_page = full_pages;
         self.buffer.offset = tail_offset;
         self.buffer.clear();
 
@@ -1243,8 +1187,7 @@ impl<B: Blob> Writer<B> {
 
     /// Perform a shrink to a partial page tip and make the shorter CRC slot authoritative.
     async fn shrink_to_partial(
-        buf_guard: &mut Buffer,
-        blob_guard: &mut BlobState<B>,
+        &mut self,
         full_pages: u64,
         partial_bytes: u64,
         logical_page_size: u64,
@@ -1252,36 +1195,33 @@ impl<B: Blob> Writer<B> {
     ) -> Result<(), Error> {
         // Update blob state and buffer based on the desired logical size. The page data is
         // read with CRC validation, then durably rewritten below with a shorter CRC.
-        blob_guard.current_page = full_pages;
-        buf_guard.offset = tail_offset;
+        self.current_page = full_pages;
+        self.buffer.offset = tail_offset;
 
-        let (page_data, old_crc) = super::get_page_with_checksum_from_blob(
-            &blob_guard.blob,
-            full_pages,
-            logical_page_size,
-        )
-        .await?;
+        let (page_data, old_crc) =
+            super::get_page_with_checksum_from_blob(&self.blob, full_pages, logical_page_size)
+                .await?;
 
         // Ensure the validated data covers what we need.
         if (page_data.len() as u64) < partial_bytes {
             return Err(Error::InvalidChecksum);
         }
 
-        buf_guard.clear();
+        self.buffer.clear();
         let new_data = &page_data.as_ref()[..partial_bytes as usize];
-        let over_capacity = buf_guard.append(new_data);
+        let over_capacity = self.buffer.append(new_data);
         assert!(!over_capacity);
 
-        let final_record = Self::sync_partial_page_shrink(
-            blob_guard,
-            full_pages,
-            logical_page_size,
-            partial_bytes as u16,
-            Crc32::checksum(new_data),
-            &old_crc,
-        )
-        .await?;
-        blob_guard.partial_page_state = Some(final_record);
+        let final_record = self
+            .sync_partial_page_shrink(
+                full_pages,
+                logical_page_size,
+                partial_bytes as u16,
+                Crc32::checksum(new_data),
+                &old_crc,
+            )
+            .await?;
+        self.partial_page_state = Some(final_record);
 
         Ok(())
     }
@@ -1302,7 +1242,17 @@ impl<B: Blob> Writer<B> {
 /// [`super::Sealed`] handle.
 pub struct Writer<B: Blob> {
     /// The underlying blob being wrapped.
-    blob_state: BlobState<B>,
+    blob: B,
+
+    /// The page where the next appended byte will be written to.
+    current_page: u64,
+
+    /// The state of the partial page in the blob. If it was written due to a sync call, then this
+    /// will contain its CRC record.
+    partial_page_state: Option<Checksum>,
+
+    /// Whether prior plain writes or resizes must be made durable by a full sync.
+    needs_sync: bool,
 
     /// Unique id assigned to this blob by the page cache.
     id: u64,
@@ -1327,10 +1277,10 @@ impl<B: Blob> Writer<B> {
         // mirrors the pre-flush done by [`Self::replay`].
         self.flush_internal(true, false).await?;
 
-        // After flush, the buffer holds at most the partial-page logical bytes and `blob_state`
-        // reflects the on-disk state of that page.
+        // After flush, the buffer holds at most the partial-page logical bytes and
+        // `partial_page_state` reflects the on-disk state of that page.
         let logical_page_size = self.cache_ref.page_size();
-        let full_pages = self.blob_state.current_page;
+        let full_pages = self.current_page;
         assert_eq!(
             full_pages.checked_mul(logical_page_size),
             Some(self.buffer.offset),
@@ -1346,7 +1296,7 @@ impl<B: Blob> Writer<B> {
             Some(copy.freeze())
         };
         let size = self.buffer.size();
-        let blob = self.blob_state.blob.clone();
+        let blob = self.blob.clone();
 
         Ok(super::Sealed::new(
             blob,
