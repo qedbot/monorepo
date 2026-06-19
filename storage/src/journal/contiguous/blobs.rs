@@ -5,7 +5,7 @@ use commonware_formatting::hex;
 use commonware_runtime::{
     buffer::paged::{CacheRef, Sealed, Writer},
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
-    Blob, Error as RError, IoBuf, IoBufMut, IoBufs,
+    Blob, Error as RError,
 };
 use futures::future::try_join_all;
 use std::{
@@ -425,52 +425,6 @@ impl<E: Context> Blobs<E> {
     }
 }
 
-/// A read handle for one blob, resolved from a [`Snapshot`]. Both the sealed history and the tail
-/// snapshot are owned [`Sealed`] views.
-pub(super) struct Handle<'a, B: Blob>(&'a Sealed<B>);
-
-impl<B: Blob> Handle<'_, B> {
-    pub(super) async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
-        self.0.read_at(offset, len).await.map_err(Error::Runtime)
-    }
-
-    /// Read up to `len` bytes starting at `offset`, returning the bytes and how many were
-    /// available.
-    pub(super) async fn read_up_to(
-        &self,
-        offset: u64,
-        len: usize,
-    ) -> Result<(IoBuf, usize), Error> {
-        let (buf, available) = self
-            .0
-            .read_up_to(offset, len, IoBufMut::with_capacity(len))
-            .await
-            .map_err(Error::Runtime)?;
-        Ok((buf.freeze(), available))
-    }
-
-    /// The blob's size, if it can be observed without waiting.
-    pub(super) fn try_size(&self) -> Option<u64> {
-        Some(self.0.size())
-    }
-
-    pub(super) async fn read_many_into(
-        &self,
-        buf: &mut [u8],
-        offsets: &[u64],
-        item_size: NonZeroUsize,
-    ) -> Result<usize, Error> {
-        self.0
-            .read_many_into(buf, offsets, item_size)
-            .await
-            .map_err(Error::Runtime)
-    }
-
-    pub(super) fn try_read_sync(&self, offset: u64, buf: &mut [u8]) -> bool {
-        self.0.try_read_sync(offset, buf)
-    }
-}
-
 /// An owned copy of the journal's blob handles and bounds, captured by [`Blobs::to_snapshot`].
 /// Later appends, seals, and prunes are invisible to it: it serves the positions in its frozen
 /// `bounds` from the handles retained at capture, so even pruned blobs stay readable. A rewind
@@ -523,18 +477,18 @@ impl<B: Blob> Snapshot<B> {
         self.oldest_blob_index + self.sealed.len() as u64
     }
 
-    /// Resolve the read handle for `blob`, if retained.
-    pub(super) fn handle(&self, blob: u64) -> Option<Handle<'_, B>> {
+    /// Resolve the [`Sealed`] view for `blob`, if retained.
+    pub(super) fn handle(&self, blob: u64) -> Option<&Sealed<B>> {
         if blob == self.tail_blob_index() {
-            return Some(Handle(&self.tail));
+            return Some(&self.tail);
         }
         let idx = blob.checked_sub(self.oldest_blob_index)?;
-        self.sealed.get(idx as usize).map(Handle)
+        self.sealed.get(idx as usize)
     }
 
-    /// Resolve the read handle for `blob`, treating absence as corruption: callers only ask
+    /// Resolve the [`Sealed`] view for `blob`, treating absence as corruption: callers only ask
     /// for blobs implied by positions validated against `bounds`.
-    pub(super) fn require_handle(&self, blob: u64) -> Result<Handle<'_, B>, Error> {
+    pub(super) fn require_handle(&self, blob: u64) -> Result<&Sealed<B>, Error> {
         self.handle(blob)
             .ok_or_else(|| Error::Corruption(format!("blob {blob} missing from snapshot")))
     }

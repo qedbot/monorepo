@@ -117,8 +117,7 @@ pub struct Config<C> {
 /// State for replaying a single section's blob.
 struct ReplayState<'a, B: Blob, C> {
     section: u64,
-    // Need a mutable [Writer] because replay may repair the blob by rewinding invalid trailing
-    // data (resize/sync take `&mut self`).
+    // Need a [Writer] because replay may repair the blob by rewinding invalid trailing data.
     blob: &'a mut Writer<B>,
     replay: Replay<B>,
     skip_bytes: u64,

@@ -4,7 +4,7 @@
 //! the preferred recovery point for replaying data to rebuild offset entries.
 
 use super::{
-    blobs::{Blobs, Handle, Partition, Snapshot},
+    blobs::{Blobs, Partition, Snapshot},
     fixed,
     metrics::VariableMetrics as Metrics,
     replay::{self, Source as _},
@@ -309,10 +309,22 @@ pub struct Reader<E: Context, V: Codec> {
 }
 
 impl<E: Context, V: CodecShared> Reader<E, V> {
-    /// Read the varint-framed item at byte `offset` via `handle`.
-    async fn read_at_offset(&self, handle: &Handle<'_, E::Blob>, offset: u64) -> Result<V, Error> {
+    /// Read the varint-framed item at byte `offset` from `sealed`.
+    async fn read_at_offset(
+        &self,
+        sealed: &paged::Sealed<E::Blob>,
+        offset: u64,
+    ) -> Result<V, Error> {
         // Read the varint header (max 5 bytes for u32).
-        let (buf, available) = handle.read_up_to(offset, MAX_U32_VARINT_SIZE).await?;
+        let (buf, available) = sealed
+            .read_up_to(
+                offset,
+                MAX_U32_VARINT_SIZE,
+                IoBufMut::with_capacity(MAX_U32_VARINT_SIZE),
+            )
+            .await
+            .map_err(Error::Runtime)?;
+        let buf = buf.freeze();
         let mut cursor = Cursor::new(buf.slice(..available));
         let (_, item_info) = find_frame(&mut cursor, offset)?;
 
@@ -337,7 +349,10 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
                     .checked_add(varint_len as u64)
                     .and_then(|offset| offset.checked_add(prefix_len as u64))
                     .ok_or(Error::OffsetOverflow)?;
-                let remainder = handle.read_at(read_offset, total_len - prefix_len).await?;
+                let remainder = sealed
+                    .read_at(read_offset, total_len - prefix_len)
+                    .await
+                    .map_err(Error::Runtime)?;
                 decode_item::<V>(prefix.chain(remainder), &self.codec_config, self.compressed)
             }
         }
@@ -351,7 +366,7 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
     /// strictly increasing.
     async fn read_consecutive(
         &self,
-        handle: &Handle<'_, E::Blob>,
+        sealed: &paged::Sealed<E::Blob>,
         blob: u64,
         offsets: &[u64],
     ) -> Result<Vec<V>, Error> {
@@ -359,7 +374,7 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
         if offsets.len() <= 1 {
             let mut items = Vec::with_capacity(offsets.len());
             for &offset in offsets {
-                items.push(self.read_at_offset(handle, offset).await?);
+                items.push(self.read_at_offset(sealed, offset).await?);
             }
             return Ok(items);
         }
@@ -378,7 +393,11 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
         let start = offsets[0];
         let end = offsets[offsets.len() - 1];
         let range_len = usize::try_from(end - start).map_err(|_| Error::OffsetOverflow)?;
-        let bytes = handle.read_at(start, range_len).await?.coalesce();
+        let bytes = sealed
+            .read_at(start, range_len)
+            .await
+            .map_err(Error::Runtime)?
+            .coalesce();
         let bytes = bytes.as_ref();
 
         let mut items = Vec::with_capacity(offsets.len());
@@ -418,7 +437,7 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
             local_offset = data_end;
         }
 
-        items.push(self.read_at_offset(handle, end).await?);
+        items.push(self.read_at_offset(sealed, end).await?);
         Ok(items)
     }
 
@@ -426,10 +445,10 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
     fn try_read_sync_into(&self, position: u64, buf: &mut Vec<u8>) -> Option<V> {
         self.data.validate_readable(position).ok()?;
         let offset = self.offsets.try_read_sync(position)?;
-        let handle = self
+        let sealed = self
             .data
             .handle(position_to_blob(position, self.items_per_blob.get()))?;
-        let remaining = handle.try_size()?.checked_sub(offset)?;
+        let remaining = sealed.size().checked_sub(offset)?;
         let header_len = usize::try_from(remaining.min(MAX_U32_VARINT_SIZE as u64)).ok()?;
         if header_len == 0 {
             return None;
@@ -437,7 +456,7 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
 
         // Read the varint header to determine item size.
         let mut header = [0u8; MAX_U32_VARINT_SIZE];
-        if !handle.try_read_sync(offset, &mut header[..header_len]) {
+        if !sealed.try_read_sync(offset, &mut header[..header_len]) {
             return None;
         }
         let mut cursor = Cursor::new(&header[..header_len]);
@@ -471,7 +490,7 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
 
         // Otherwise try reading the full item from cache.
         buf.resize(item_len, 0);
-        if !handle.try_read_sync(offset, buf) {
+        if !sealed.try_read_sync(offset, buf) {
             return None;
         }
         decode_item::<V>(
@@ -504,10 +523,10 @@ impl<E: Context, V: CodecShared> super::Reader for Reader<E, V> {
         let _timer = self.metrics.read_timer();
         self.data.validate_readable(position)?;
         let offset = self.offsets.read(position).await?;
-        let handle = self
+        let sealed = self
             .data
             .require_handle(position_to_blob(position, self.items_per_blob.get()))?;
-        let item = self.read_at_offset(&handle, offset).await?;
+        let item = self.read_at_offset(sealed, offset).await?;
         self.metrics.items_read.inc();
         Ok(item)
     }
@@ -576,7 +595,7 @@ impl<E: Context, V: CodecShared> super::Reader for Reader<E, V> {
                 group_end += 1;
             }
 
-            let handle = self.data.require_handle(blob)?;
+            let sealed = self.data.require_handle(blob)?;
             let mut run_start = group_start;
             while run_start < group_end {
                 let mut run_end = run_start + 1;
@@ -587,7 +606,7 @@ impl<E: Context, V: CodecShared> super::Reader for Reader<E, V> {
                 }
 
                 let items = self
-                    .read_consecutive(&handle, blob, &miss_offsets[run_start..run_end])
+                    .read_consecutive(sealed, blob, &miss_offsets[run_start..run_end])
                     .await?;
 
                 for (item, &miss_idx) in items.into_iter().zip(&miss_indices[run_start..run_end]) {
@@ -1587,8 +1606,6 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
 
         let start_blob = position_to_blob(start_position, items_per_blob);
         let end_blob = position_to_blob(end_position - 1, items_per_blob);
-        // Syncs are sequential: each writer's `sync` takes `&mut self`, so the concurrent
-        // fan-out used previously is no longer possible.
         for (_, writer) in pending.range_mut(start_blob..=end_blob) {
             writer.sync().await.map_err(Error::Runtime)?;
         }

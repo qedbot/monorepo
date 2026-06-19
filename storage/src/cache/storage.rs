@@ -272,7 +272,6 @@ impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
 
     /// Sync all pending writes.
     pub async fn sync(&mut self) -> Result<(), Error> {
-        // Syncs run sequentially: the journal's `sync` takes `&mut self`.
         let pending: Vec<u64> = self.pending.iter().copied().collect();
         for section in pending {
             self.journal.sync(section).await?;

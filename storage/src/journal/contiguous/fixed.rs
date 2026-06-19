@@ -109,7 +109,7 @@
 //! The `replay` method supports fast reading of all unpruned items into memory.
 
 use super::{
-    blobs::{Blobs, Handle, Partition, Snapshot},
+    blobs::{Blobs, Partition, Snapshot},
     checkpoint::Checkpoint,
     replay::{self, Source as _},
 };
@@ -1038,15 +1038,15 @@ pub struct Reader<E: Context, A> {
 }
 
 impl<E: Context, A: CodecFixedShared> Reader<E, A> {
-    /// Resolve `pos` to its read handle and byte offset within the blob.
-    fn locate(&self, pos: u64) -> Result<(Handle<'_, E::Blob>, u64), Error> {
+    /// Resolve `pos` to its [`paged::Sealed`] view and byte offset within the blob.
+    fn locate(&self, pos: u64) -> Result<(&paged::Sealed<E::Blob>, u64), Error> {
         self.snapshot.validate_readable(pos)?;
         let items_per_blob = self.items_per_blob.get();
         let blob = pos / items_per_blob;
         let pos_in_blob = pos - first_in_blob(self.snapshot.bounds.start, blob, items_per_blob)?;
         let offset = Journal::<E, A>::items_to_bytes(pos_in_blob)?;
-        let handle = self.snapshot.require_handle(blob)?;
-        Ok((handle, offset))
+        let sealed = self.snapshot.require_handle(blob)?;
+        Ok((sealed, offset))
     }
 
     /// Read the item at position `pos` in the journal.
@@ -1056,8 +1056,11 @@ impl<E: Context, A: CodecFixedShared> Reader<E, A> {
     ///  - [Error::ItemPruned] if the item at position `pos` is pruned.
     ///  - [Error::ItemOutOfRange] if the item at position `pos` does not exist.
     async fn read_inner(&self, pos: u64) -> Result<A, Error> {
-        let (handle, offset) = self.locate(pos)?;
-        let bufs = handle.read_at(offset, A::SIZE).await?;
+        let (sealed, offset) = self.locate(pos)?;
+        let bufs = sealed
+            .read_at(offset, A::SIZE)
+            .await
+            .map_err(Error::Runtime)?;
         A::decode(bufs.coalesce()).map_err(Error::Codec)
     }
 
@@ -1070,9 +1073,9 @@ impl<E: Context, A: CodecFixedShared> Reader<E, A> {
 
     /// Read an item synchronously using caller-provided buffer.
     fn try_read_sync_into(&self, pos: u64, buf: &mut [u8]) -> Option<A> {
-        let (handle, offset) = self.locate(pos).ok()?;
+        let (sealed, offset) = self.locate(pos).ok()?;
         let buf = &mut buf[..A::SIZE];
-        if !handle.try_read_sync(offset, buf) {
+        if !sealed.try_read_sync(offset, buf) {
             return None;
         }
         A::decode(&buf[..]).ok()
@@ -1139,11 +1142,12 @@ impl<E: Context, A: CodecFixedShared> crate::journal::contiguous::Reader for Rea
                 .map(|&pos| Journal::<E, A>::items_to_bytes(pos - first_position))
                 .collect::<Result<_, _>>()?;
 
-            let handle = self.snapshot.require_handle(blob)?;
+            let sealed = self.snapshot.require_handle(blob)?;
             let buf = &mut reusable_buf[..group.len() * chunk_size];
-            let group_hits = handle
+            let group_hits = sealed
                 .read_many_into(buf, &blob_offsets, Journal::<E, A>::CHUNK_SIZE)
-                .await?;
+                .await
+                .map_err(Error::Runtime)?;
             hits += group_hits as u64;
 
             for slice in buf.chunks_exact(chunk_size) {
@@ -4823,12 +4827,9 @@ mod tests {
         // exact hit/miss accounting over a mixed cached/uncached batch.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            // Use a cache large enough to hold the batch's whole working set. The tail blob's
-            // flushed full page is served from the page cache (the snapshot owns only the
-            // unflushed remainder), so with a too-small cache the batch's own blob reads would
-            // evict a page it later needs, making `read_many` miss a position that
-            // `try_read_sync` reports as available. Sizing the cache above the batch footprint
-            // keeps the two views consistent, so the hit/miss accounting below is exact.
+            // `read_many`'s batched hit count only matches the per-position `try_read_sync` probes
+            // (`expected_hits` below) when the batch never evicts a page it still needs mid-read,
+            // so size the cache to hold the whole batch's working set rather than the default 3.
             let cfg = Config {
                 partition: "test-partition".into(),
                 items_per_blob: NZU64!(8),

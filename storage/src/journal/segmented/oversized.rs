@@ -339,9 +339,6 @@ impl<E: BufferPooler + Storage + Metrics, I: Record + Send + Sync, V: CodecShare
     }
 
     /// Sync both journals for given section.
-    ///
-    /// Syncs run sequentially: section-buffer `sync` takes `&mut self`, so the two journals
-    /// cannot be synced concurrently.
     pub async fn sync(&mut self, section: u64) -> Result<(), Error> {
         self.index.sync(section).await?;
         self.values.sync(section).await

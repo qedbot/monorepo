@@ -1058,7 +1058,7 @@ impl<E: BufferPooler + Context, K: Array, V: CodecShared> Freezer<E, K, V> {
     //
     // TODO:(<https://github.com/commonwarexyz/monorepo/issues/2910>): Make this non &mut.
     pub async fn sync(&mut self) -> Result<Checkpoint, Error> {
-        // Sync all modified sections for oversized journal. Sequential: `sync` is `&mut`.
+        // Sync all modified sections for oversized journal.
         let modified: Vec<u64> = self.modified_sections.iter().copied().collect();
         for section in modified {
             self.oversized.sync(section).await?;

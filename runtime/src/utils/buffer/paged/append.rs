@@ -132,26 +132,6 @@ impl<B: Blob> BlobState<B> {
     }
 }
 
-/// The mutable state backing a [Writer].
-///
-/// The single [Writer] owns this exclusively; appends take `&mut self`, so no interior mutability
-/// or locking is required. Readers do not share this state: a long-lived read handle is taken via
-/// [Writer::snapshot], which captures an owned [`super::Sealed`].
-struct Shared<B: Blob> {
-    /// The underlying blob being wrapped.
-    blob_state: BlobState<B>,
-
-    /// Unique id assigned to this blob by the page cache.
-    id: u64,
-
-    /// A reference to the page cache that manages read caching for this blob.
-    cache_ref: CacheRef,
-
-    /// The write buffer containing any logical bytes following the last full page boundary in the
-    /// underlying blob.
-    buffer: Buffer,
-}
-
 /// Adjusts a requested write-buffer `capacity` upward to the value the buffer actually uses,
 /// applying two upward adjustments:
 ///
@@ -192,7 +172,7 @@ const fn too_big_for_buffer(
     overflows_capacity && has_full_page_after_fill
 }
 
-impl<B: Blob> Shared<B> {
+impl<B: Blob> Writer<B> {
     /// Create the shared state for the provided `blob` that is known to have `blob_size`
     /// underlying physical bytes, using the provided `cache_ref` for read caching, and a write
     /// buffer with capacity `capacity`. Rewinds the blob if necessary to ensure it only contains
@@ -647,12 +627,11 @@ impl<B: Blob> Shared<B> {
         let Some(end_offset) = offset.checked_add(buf.len() as u64) else {
             return false;
         };
-        let buffer = &self.buffer;
-        if offset < buffer.offset || end_offset > buffer.size() {
+        if offset < self.buffer.offset || end_offset > self.buffer.size() {
             return false;
         }
-        let src_start = (offset - buffer.offset) as usize;
-        buf.copy_from_slice(&buffer.as_ref()[src_start..src_start + buf.len()]);
+        let src_start = (offset - self.buffer.offset) as usize;
+        buf.copy_from_slice(&self.buffer.as_ref()[src_start..src_start + buf.len()]);
         true
     }
 
@@ -684,7 +663,7 @@ impl<B: Blob> Shared<B> {
             bufs.truncate(0);
             return Ok((bufs, 0));
         }
-        let blob_size = self.size();
+        let blob_size = self.buffer.size();
         let available = (blob_size.saturating_sub(logical_offset) as usize).min(len);
         if available == 0 {
             return Err(Error::BlobInsufficientLength);
@@ -710,16 +689,20 @@ impl<B: Blob> Shared<B> {
         offsets: &[u64],
         item_size: NonZeroUsize,
     ) -> Result<usize, Error> {
-        let buffer = &self.buffer;
-        super::validate_read_many_into(buf.len(), offsets, item_size, buffer.size())?;
+        super::validate_read_many_into(buf.len(), offsets, item_size, self.buffer.size())?;
         if offsets.is_empty() {
             return Ok(0);
         }
 
         // Copy items overlapping the tip buffer into place and collect the rest as
         // (slice, offset) pairs for cache/blob reads.
-        let mut cache_ranges =
-            super::split_read_many(buf, offsets, item_size, buffer.offset, buffer.as_ref());
+        let mut cache_ranges = super::split_read_many(
+            buf,
+            offsets,
+            item_size,
+            self.buffer.offset,
+            self.buffer.as_ref(),
+        );
 
         if cache_ranges.is_empty() {
             return Ok(offsets.len());
@@ -758,24 +741,22 @@ impl<B: Blob> Shared<B> {
             .checked_add(buf.len() as u64)
             .ok_or(Error::OffsetOverflow)?;
 
-        let buffer = &self.buffer;
-
         // If the data required is beyond the size of the blob, return an error.
-        if end_offset > buffer.size() {
+        if end_offset > self.buffer.size() {
             return Err(Error::BlobInsufficientLength);
         }
 
         // Extract any bytes from the buffer that overlap with the requested range.
-        let remaining = if end_offset <= buffer.offset {
+        let remaining = if end_offset <= self.buffer.offset {
             // No overlap with tip.
             buf.len()
         } else {
             // Overlap is always a suffix of requested range.
-            let overlap_start = buffer.offset.max(logical_offset);
+            let overlap_start = self.buffer.offset.max(logical_offset);
             let dst_start = (overlap_start - logical_offset) as usize;
-            let src_start = (overlap_start - buffer.offset) as usize;
+            let src_start = (overlap_start - self.buffer.offset) as usize;
             let copied = buf.len() - dst_start;
-            buf[dst_start..].copy_from_slice(&buffer.as_ref()[src_start..src_start + copied]);
+            buf[dst_start..].copy_from_slice(&self.buffer.as_ref()[src_start..src_start + copied]);
             dst_start
         };
 
@@ -1086,15 +1067,14 @@ impl<B: Blob> Shared<B> {
         let physical_page_size = logical_page_size + CHECKSUM_SIZE;
         let prefetch_pages = buffer_size.get() / physical_page_size as usize;
         let prefetch_pages = prefetch_pages.max(1); // At least 1 page
-        let blob_state = &self.blob_state;
 
         // Compute both physical and logical blob sizes.
         let (physical_blob_size, logical_blob_size) =
-            blob_state.partial_page_state.as_ref().map_or_else(
+            self.blob_state.partial_page_state.as_ref().map_or_else(
                 || {
                     // All pages are full.
-                    let physical = physical_page_size * blob_state.current_page;
-                    let logical = logical_page_size * blob_state.current_page;
+                    let physical = physical_page_size * self.blob_state.current_page;
+                    let logical = logical_page_size * self.blob_state.current_page;
                     (physical, logical)
                 },
                 |crc_record| {
@@ -1102,15 +1082,15 @@ impl<B: Blob> Shared<B> {
                     let (partial_len, _) = crc_record.get_crc();
                     let partial_len = partial_len as u64;
                     // Physical: all pages including the partial one (which is padded to full size).
-                    let physical = physical_page_size * (blob_state.current_page + 1);
+                    let physical = physical_page_size * (self.blob_state.current_page + 1);
                     // Logical: full pages before this + partial page's actual data length.
-                    let logical = logical_page_size * blob_state.current_page + partial_len;
+                    let logical = logical_page_size * self.blob_state.current_page + partial_len;
                     (physical, logical)
                 },
             );
 
         let reader = PageReader::new(
-            blob_state.blob.clone(),
+            self.blob_state.blob.clone(),
             physical_blob_size,
             logical_blob_size,
             prefetch_pages,
@@ -1151,7 +1131,7 @@ impl<B: Blob> Shared<B> {
     }
 }
 
-impl<B: Blob> Shared<B> {
+impl<B: Blob> Writer<B> {
     /// Flushes buffered data and makes all pending mutations durable.
     ///
     /// A single physical write can be persisted with [`Blob::write_at_sync`]. If there
@@ -1180,7 +1160,7 @@ impl<B: Blob> Shared<B> {
     /// - Concurrent readers which try to read past the new size during the resize may error.
     /// - The resize is not guaranteed durable until the next sync.
     async fn resize(&mut self, size: u64) -> Result<(), Error> {
-        let current_size = self.size();
+        let current_size = self.buffer.size();
         if size == current_size {
             return Ok(());
         }
@@ -1348,7 +1328,6 @@ impl<B: Blob> Writer<B> {
     /// Capture an owned, read-only [`super::Sealed`] snapshot of the blob's current contents.
     ///
     /// The snapshot is independent of the writer: subsequent appends do not change what it reads.
-    /// It is the way to obtain a long-lived read handle now that the writer is exclusively owned.
     pub fn snapshot(&self) -> super::Sealed<B> {
         self.shared.snapshot()
     }

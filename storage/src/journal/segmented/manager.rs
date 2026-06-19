@@ -225,9 +225,6 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
     }
 
     /// Sync all sections to storage.
-    ///
-    /// Syncs run sequentially: each section buffer's `sync` takes `&mut self`, so the prior
-    /// concurrent fan-out is no longer possible.
     pub async fn sync_all(&mut self) -> Result<(), Error> {
         let mut count = 0u64;
         for blob in self.blobs.values_mut() {
