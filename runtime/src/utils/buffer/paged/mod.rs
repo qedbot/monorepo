@@ -33,7 +33,7 @@ mod cache;
 mod read;
 mod sealed;
 
-pub use append::{Reader, Writer};
+pub use append::Writer;
 pub use cache::CacheRef;
 pub use read::Replay;
 pub use sealed::Sealed;

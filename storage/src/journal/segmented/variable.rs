@@ -117,8 +117,9 @@ pub struct Config<C> {
 /// State for replaying a single section's blob.
 struct ReplayState<'a, B: Blob, C> {
     section: u64,
-    // Need a [Writer] because replay may repair the blob by rewinding invalid trailing data.
-    blob: &'a Writer<B>,
+    // Need a mutable [Writer] because replay may repair the blob by rewinding invalid trailing
+    // data (resize/sync take `&mut self`).
+    blob: &'a mut Writer<B>,
     replay: Replay<B>,
     skip_bytes: u64,
     offset: u64,
@@ -228,23 +229,19 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
     /// `start_section` and `offset` into that section. Each item is returned as a tuple of
     /// (section, offset, size, item).
     pub async fn replay(
-        &self,
+        &mut self,
         start_section: u64,
         mut start_offset: u64,
         buffer: NonZeroUsize,
     ) -> Result<impl Stream<Item = Result<(u64, u64, u32, V), Error>> + Send + '_, Error> {
-        // Collect all blobs to replay (keeping blob reference for potential resize)
+        // Collect all blobs to replay (keeping a mutable blob reference for potential resize).
         let codec_config = self.codec_config.clone();
         let compressed = self.compression.is_some();
         let mut blobs = Vec::new();
-        for (&section, blob) in self.manager.sections_from(start_section) {
-            blobs.push((
-                section,
-                blob,
-                blob.replay(buffer).await?,
-                codec_config.clone(),
-                compressed,
-            ));
+        for (&section, blob) in self.manager.sections_from_mut(start_section) {
+            // Compute the replay before moving the `&mut` blob handle into the tuple.
+            let replay = blob.replay(buffer).await?;
+            blobs.push((section, blob, replay, codec_config.clone(), compressed));
         }
 
         // Stream items as they are read to avoid occupying too much memory
@@ -615,12 +612,12 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
     /// Ensures that all data in a given `section` is synced to the underlying store.
     ///
     /// If the `section` does not exist, no error will be returned.
-    pub async fn sync(&self, section: u64) -> Result<(), Error> {
+    pub async fn sync(&mut self, section: u64) -> Result<(), Error> {
         self.manager.sync(section).await
     }
 
     /// Syncs all open sections.
-    pub async fn sync_all(&self) -> Result<(), Error> {
+    pub async fn sync_all(&mut self) -> Result<(), Error> {
         self.manager.sync_all().await
     }
 
@@ -709,7 +706,7 @@ mod tests {
             // Drop and re-open the journal to simulate a restart
             journal.sync(index).await.expect("Failed to sync journal");
             drop(journal);
-            let journal = Journal::<_, i32>::init(context.child("second"), cfg)
+            let mut journal = Journal::<_, i32>::init(context.child("second"), cfg)
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -776,7 +773,7 @@ mod tests {
 
             // Drop and re-open the journal to simulate a restart
             drop(journal);
-            let journal = Journal::init(context.child("second"), cfg)
+            let mut journal = Journal::init(context.child("second"), cfg)
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -1132,7 +1129,7 @@ mod tests {
                 .expect("Failed to write incomplete data");
 
             // Initialize the journal
-            let journal = Journal::init(context, cfg)
+            let mut journal = Journal::init(context, cfg)
                 .await
                 .expect("Failed to initialize journal");
 
@@ -1187,7 +1184,7 @@ mod tests {
             journal.sync(section).await.expect("Failed to sync journal");
             drop(journal);
 
-            let journal = Journal::init(context.child("second"), cfg)
+            let mut journal = Journal::init(context.child("second"), cfg)
                 .await
                 .expect("Failed to re-initialize journal");
             *context.storage_fault_config().write() = deterministic::FaultConfig {
@@ -1254,7 +1251,7 @@ mod tests {
                 .expect("Failed to write incomplete item");
 
             // Initialize the journal
-            let journal = Journal::init(context, cfg)
+            let mut journal = Journal::init(context, cfg)
                 .await
                 .expect("Failed to initialize journal");
 
@@ -1312,7 +1309,7 @@ mod tests {
                 .expect("Failed to write item without checksum");
 
             // Initialize the journal
-            let journal = Journal::init(context, cfg)
+            let mut journal = Journal::init(context, cfg)
                 .await
                 .expect("Failed to initialize journal");
 
@@ -1374,7 +1371,7 @@ mod tests {
                 .expect("Failed to write item with bad checksum");
 
             // Initialize the journal
-            let journal = Journal::init(context.child("storage"), cfg.clone())
+            let mut journal = Journal::init(context.child("storage"), cfg.clone())
                 .await
                 .expect("Failed to initialize journal");
 
@@ -1454,7 +1451,7 @@ mod tests {
             blob.sync().await.expect("Failed to sync blob");
 
             // Re-initialize the journal to simulate a restart
-            let journal = Journal::init(context.child("second"), cfg.clone())
+            let mut journal = Journal::init(context.child("second"), cfg.clone())
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -1525,7 +1522,7 @@ mod tests {
             drop(journal);
 
             // Re-initialize the journal to simulate a restart
-            let journal = Journal::init(context.child("storage"), cfg.clone())
+            let mut journal = Journal::init(context.child("storage"), cfg.clone())
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -1602,7 +1599,7 @@ mod tests {
                 .expect("Failed to add extra data");
 
             // Re-initialize the journal to simulate a restart
-            let journal = Journal::init(context.child("second"), cfg)
+            let mut journal = Journal::init(context.child("second"), cfg)
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -1796,7 +1793,7 @@ mod tests {
 
             // Drop and reopen to test replay
             drop(journal);
-            let journal = Journal::<_, u8>::init(context.child("second"), cfg)
+            let mut journal = Journal::<_, u8>::init(context.child("second"), cfg)
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -2005,7 +2002,7 @@ mod tests {
             drop(journal);
 
             // Re-init and verify only sections 1-2 exist
-            let journal = Journal::<_, i32>::init(context.child("second"), cfg.clone())
+            let mut journal = Journal::<_, i32>::init(context.child("second"), cfg.clone())
                 .await
                 .unwrap();
 
@@ -2126,7 +2123,7 @@ mod tests {
             // The first thing encountered will be the trailing corrupt bytes
             let start_offset = valid_logical_size;
             {
-                let journal = Journal::<_, i32>::init(context.child("second"), cfg.clone())
+                let mut journal = Journal::<_, i32>::init(context.child("second"), cfg.clone())
                     .await
                     .unwrap();
 
@@ -2203,7 +2200,7 @@ mod tests {
 
             // Drop and reopen to test replay
             drop(journal);
-            let journal = Journal::<_, LargeItem>::init(context.child("second"), cfg.clone())
+            let mut journal = Journal::<_, LargeItem>::init(context.child("second"), cfg.clone())
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -2282,7 +2279,7 @@ mod tests {
             // Everything survives a sync and reopen.
             journal.sync(1).await.expect("Failed to sync");
             drop(journal);
-            let journal = Journal::<_, LargeItem>::init(context.child("second"), cfg.clone())
+            let mut journal = Journal::<_, LargeItem>::init(context.child("second"), cfg.clone())
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -2364,7 +2361,7 @@ mod tests {
 
             // Drop and reopen to test replay
             drop(journal);
-            let journal = Journal::<_, i32>::init(context.child("second"), cfg.clone())
+            let mut journal = Journal::<_, i32>::init(context.child("second"), cfg.clone())
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -2472,7 +2469,7 @@ mod tests {
 
             // Drop and reopen to test replay
             drop(journal);
-            let journal = Journal::<_, i32>::init(context.child("second"), cfg.clone())
+            let mut journal = Journal::<_, i32>::init(context.child("second"), cfg.clone())
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -2564,7 +2561,7 @@ mod tests {
 
             // Drop and reopen to test replay
             drop(journal);
-            let journal = Journal::<_, ExactItem>::init(context.child("second"), cfg.clone())
+            let mut journal = Journal::<_, ExactItem>::init(context.child("second"), cfg.clone())
                 .await
                 .expect("Failed to re-initialize journal");
 
@@ -2642,7 +2639,7 @@ mod tests {
 
             // Drop and reopen to test replay
             drop(journal);
-            let journal: Journal<_, [u8; 128]> =
+            let mut journal: Journal<_, [u8; 128]> =
                 Journal::init(context.child("second"), cfg.clone())
                     .await
                     .expect("Failed to re-initialize journal");

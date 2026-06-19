@@ -43,12 +43,8 @@ use crate::{
 };
 use bytes::BufMut;
 use commonware_cryptography::Crc32;
-use commonware_utils::sync::{AsyncRwLock, AsyncRwLockWriteGuard};
 use futures::stream::{FuturesUnordered, StreamExt};
-use std::{
-    num::{NonZeroU16, NonZeroUsize},
-    sync::Arc,
-};
+use std::num::{NonZeroU16, NonZeroUsize};
 use tracing::warn;
 
 /// Indicates which CRC slot in a page record must not be overwritten.
@@ -136,10 +132,14 @@ impl<B: Blob> BlobState<B> {
     }
 }
 
-/// State shared between a [Writer] and its [Reader]s.
+/// The mutable state backing a [Writer].
+///
+/// The single [Writer] owns this exclusively; appends take `&mut self`, so no interior mutability
+/// or locking is required. Readers do not share this state: a long-lived read handle is taken via
+/// [Writer::snapshot], which captures an owned [`super::Sealed`].
 struct Shared<B: Blob> {
     /// The underlying blob being wrapped.
-    blob_state: AsyncRwLock<BlobState<B>>,
+    blob_state: BlobState<B>,
 
     /// Unique id assigned to this blob by the page cache.
     id: u64,
@@ -149,7 +149,7 @@ struct Shared<B: Blob> {
 
     /// The write buffer containing any logical bytes following the last full page boundary in the
     /// underlying blob.
-    buffer: AsyncRwLock<Buffer>,
+    buffer: Buffer,
 }
 
 /// Adjusts a requested write-buffer `capacity` upward to the value the buffer actually uses,
@@ -248,10 +248,10 @@ impl<B: Blob> Shared<B> {
         );
 
         Ok(Self {
-            blob_state: AsyncRwLock::new(blob_state),
+            blob_state,
             id: cache_ref.next_id(),
             cache_ref,
-            buffer: AsyncRwLock::new(buffer),
+            buffer,
         })
     }
 
@@ -325,67 +325,59 @@ impl<B: Blob> Shared<B> {
 
     /// Append all bytes in `buf` to the tip of the blob, returning the logical offset at which
     /// the first byte was written.
-    async fn append(&self, buf: &[u8]) -> Result<u64, Error> {
+    async fn append(&mut self, buf: &[u8]) -> Result<u64, Error> {
         let logical_page_size = self.cache_ref.page_size() as usize;
-        let mut buf_guard = self.buffer.write().await;
 
         // Bypass the append buffer and write whole pages directly when `buf` is large.
         if too_big_for_buffer(
-            buf_guard.len(),
-            buf_guard.capacity,
+            self.buffer.len(),
+            self.buffer.capacity,
             buf.len(),
             logical_page_size,
         ) {
-            drop(buf_guard);
             return self.append_owned(IoBuf::copy_from_slice(buf)).await;
         }
 
-        let offset = buf_guard.size();
-        if buf_guard.append(buf) {
-            self.flush_internal(buf_guard, false, false).await?;
+        let offset = self.buffer.size();
+        if self.buffer.append(buf) {
+            self.flush_internal(false, false).await?;
         }
         Ok(offset)
     }
 
     /// Append all bytes in `buf` to the tip of the blob, writing whole pages directly to the
     /// underlying blob instead of staging them in the write buffer when `buf` is large.
-    async fn append_owned(&self, buf: IoBuf) -> Result<u64, Error> {
+    async fn append_owned(&mut self, buf: IoBuf) -> Result<u64, Error> {
         let logical_page_size = self.cache_ref.page_size() as usize;
-        let mut buf_guard = self.buffer.write().await;
-        let offset = buf_guard.size();
+        let offset = self.buffer.size();
 
         // Buffer the append unless `buf` is too big for the buffer.
         if !too_big_for_buffer(
-            buf_guard.len(),
-            buf_guard.capacity,
+            self.buffer.len(),
+            self.buffer.capacity,
             buf.len(),
             logical_page_size,
         ) {
-            if buf_guard.append(buf.as_ref()) {
-                self.flush_internal(buf_guard, false, false).await?;
+            if self.buffer.append(buf.as_ref()) {
+                self.flush_internal(false, false).await?;
             }
             return Ok(offset);
         }
 
         // Bytes needed to fill current page to a page boundary (0 if already aligned).
-        let fill = buf_guard.len().next_multiple_of(logical_page_size) - buf_guard.len();
+        let fill = self.buffer.len().next_multiple_of(logical_page_size) - self.buffer.len();
 
         // Top up the tip to a page boundary so its contents flush as full pages, leaving any
         // partial-page CRC handling to the regular flush path.
         if fill > 0 {
-            buf_guard.append(&buf.as_ref()[..fill]);
+            self.buffer.append(&buf.as_ref()[..fill]);
         }
-        let boundary = buf_guard.size();
-        if !buf_guard.is_empty() {
-            self.flush_internal(buf_guard, false, false).await?;
-
-            // The flush releases the buffer lock during blob I/O. Concurrent mutable operations
-            // (other appends, resize) are not supported while the direct path is in flight, so
-            // nothing may claim the boundary in the meantime.
-            buf_guard = self.buffer.write().await;
+        let boundary = self.buffer.size();
+        if !self.buffer.is_empty() {
+            self.flush_internal(false, false).await?;
             assert!(
-                buf_guard.size() == boundary && buf_guard.is_empty(),
-                "concurrent mutable operation raced a direct-path append"
+                self.buffer.size() == boundary && self.buffer.is_empty(),
+                "flush left unexpected buffered bytes before a direct-path append"
             );
         }
 
@@ -395,22 +387,16 @@ impl<B: Blob> Shared<B> {
         let mut physical_pages = IoBufs::default();
         self.append_full_pages(&bulk, None, &mut physical_pages);
 
-        // Acquire a write lock on the blob state so nobody tries to read or modify the blob
-        // while we're writing to it. Everything below up to the write mutates shared state
-        // without an intervening await, so a future dropped before the write leaves no trace;
-        // one dropped during the write is covered by the fatal-failure convention.
-        let mut blob_state = self.blob_state.write().await;
         debug_assert!(
-            blob_state.partial_page_state.is_none(),
+            self.blob_state.partial_page_state.is_none(),
             "an empty tip implies no partial page state"
         );
 
-        // Cache the pages before `replace` publishes the new size and the tip lock is released, so
-        // reads of the bulk range are served from the cache while the blob write is still in
-        // flight. Insert in write-buffer-sized chunks so the cache lock is not held across the
-        // entire copy. The capacity is a whole number of pages (see [adjusted_capacity]), so each
-        // chunk is page-aligned.
-        let chunk_len = buf_guard.capacity;
+        // Cache the pages before `replace` publishes the new size, so reads of the bulk range are
+        // served from the cache while the blob write is still in flight. Insert in
+        // write-buffer-sized chunks. The capacity is a whole number of pages (see
+        // [adjusted_capacity]), so each chunk is page-aligned.
+        let chunk_len = self.buffer.capacity;
         let mut cache_offset = boundary;
         for chunk in bulk.as_ref().chunks(chunk_len) {
             let remaining = self.cache_ref.cache(self.id, chunk, cache_offset);
@@ -422,7 +408,7 @@ impl<B: Blob> Shared<B> {
         // The suffix (less than one page) is copied: a sub-page tip is never drained by flush,
         // so seeding it with a view of `buf` would pin the entire backing allocation until the
         // next append to this blob (or forever, if there is none).
-        blob_state.current_page += (bulk_len / logical_page_size) as u64;
+        self.blob_state.current_page += (bulk_len / logical_page_size) as u64;
         let suffix = buf.slice(fill + bulk_len..);
         let suffix = if suffix.is_empty() {
             suffix
@@ -431,21 +417,19 @@ impl<B: Blob> Shared<B> {
             copied.put_slice(suffix.as_ref());
             copied.freeze()
         };
-        buf_guard.replace(boundary + bulk_len as u64, suffix);
+        self.buffer.replace(boundary + bulk_len as u64, suffix);
 
         // Make sure the buffer offset and underlying blob agree on the state of the tip.
         assert_eq!(
-            blob_state.current_page * self.cache_ref.page_size(),
-            buf_guard.offset
+            self.blob_state.current_page * self.cache_ref.page_size(),
+            self.buffer.offset
         );
-
-        // Release the buffer lock to allow for concurrent reads & buffered writes while we
-        // write the physical pages.
-        drop(buf_guard);
 
         let physical_page_size = logical_page_size as u64 + CHECKSUM_SIZE;
         let write_at_offset = boundary / logical_page_size as u64 * physical_page_size;
-        blob_state.write_at(write_at_offset, physical_pages).await?;
+        self.blob_state
+            .write_at(write_at_offset, physical_pages)
+            .await?;
 
         Ok(offset)
     }
@@ -461,34 +445,18 @@ impl<B: Blob> Shared<B> {
     /// by writing it and syncing the blob when there are. Flushes split around a protected CRC use
     /// plain writes so the caller can make them durable with one sync.
     ///
-    /// # Serialization
-    ///
-    /// This method reads `partial_page_state` from `blob_state` under a read lock, then later
-    /// acquires `blob_state` as a write lock to commit the new state. This is safe because the
-    /// caller always holds the buffer write lock (`buf_guard`), and all paths into `flush_internal`
-    /// require that lock, so concurrent flushes are impossible.
-    ///
     /// Returns `true` if the flush made its writes durable, so no additional sync is needed.
     async fn flush_internal(
-        &self,
-        mut buf_guard: AsyncRwLockWriteGuard<'_, Buffer>,
+        &mut self,
         write_partial_page: bool,
         sync: bool,
     ) -> Result<bool, Error> {
-        let buffer = &mut *buf_guard;
-
-        // Read the old partial page state before doing the heavy work of preparing physical pages.
-        // This is safe because partial_page_state is only modified by flush_internal, and we hold
-        // the buffer write lock which prevents concurrent flushes.
-        let old_partial_page_state = {
-            let blob_state = self.blob_state.read().await;
-            blob_state.partial_page_state.clone()
-        };
+        let old_partial_page_state = self.blob_state.partial_page_state.clone();
 
         // Prepare the *physical* pages corresponding to the data in the buffer.
         // Pass the old partial page state so the CRC record is constructed correctly.
         let (mut physical_pages, partial_page_state) = self.to_physical_pages(
-            &*buffer,
+            &self.buffer,
             write_partial_page,
             old_partial_page_state.as_ref(),
         );
@@ -501,42 +469,37 @@ impl<B: Blob> Shared<B> {
         // Split buffered bytes into full logical pages to hand off now, leaving any trailing
         // partial page in tip for continued buffering.
         let logical_page_size = self.cache_ref.page_size() as usize;
-        let pages_to_cache = buffer.len() / logical_page_size;
+        let pages_to_cache = self.buffer.len() / logical_page_size;
         let bytes_to_drain = pages_to_cache * logical_page_size;
 
         // Remember the logical start offset and page bytes for caching of flushed full pages.
         let cache_pages = if pages_to_cache > 0 {
-            Some((buffer.offset, buffer.slice(..bytes_to_drain)))
+            Some((self.buffer.offset, self.buffer.slice(..bytes_to_drain)))
         } else {
             None
         };
 
         // Drain full pages from the buffered logical data. If the tip is fully drained, detach its
         // backing so empty append buffers don't retain pooled storage.
-        if bytes_to_drain == buffer.len() && bytes_to_drain != 0 {
-            let _ = buffer
+        if bytes_to_drain == self.buffer.len() && bytes_to_drain != 0 {
+            let _ = self
+                .buffer
                 .take()
                 .expect("take must succeed when flush drains all buffered bytes");
         } else if bytes_to_drain != 0 {
-            buffer.drop_prefix(bytes_to_drain);
-            buffer.offset += bytes_to_drain as u64;
+            self.buffer.drop_prefix(bytes_to_drain);
+            self.buffer.offset += bytes_to_drain as u64;
         }
-        let new_offset = buffer.offset;
+        let new_offset = self.buffer.offset;
 
-        // Cache full pages before releasing the tip lock so reads don't observe stale persisted
-        // bytes during the handoff from tip to cache.
+        // Cache full pages before publishing the new blob state so reads don't observe stale
+        // persisted bytes during the handoff from tip to cache.
         if let Some((cache_offset, pages)) = cache_pages {
             let remaining = self.cache_ref.cache(self.id, pages.as_ref(), cache_offset);
             assert_eq!(remaining, 0, "cached full-page prefix must be page-aligned");
         }
 
-        // Acquire a write lock on the blob state so nobody tries to read or modify the blob while
-        // we're writing to it.
-        let mut blob_state = self.blob_state.write().await;
-
-        // Release the buffer lock to allow for concurrent reads & buffered writes while we write
-        // the physical pages.
-        drop(buf_guard);
+        let blob_state = &mut self.blob_state;
 
         let physical_page_size = logical_page_size + CHECKSUM_SIZE as usize;
         let write_at_offset = blob_state.current_page * physical_page_size as u64;
@@ -660,18 +623,13 @@ impl<B: Blob> Shared<B> {
     }
 
     /// Returns the logical size of the blob. This accounts for both written and buffered data.
-    async fn size(&self) -> u64 {
-        let buffer = self.buffer.read().await;
-        buffer.size()
+    const fn size(&self) -> u64 {
+        self.buffer.size()
     }
 
-    /// Returns the logical size of the blob if it can be observed without waiting.
-    ///
-    /// This is useful for opportunistic fast paths that should fall back rather than contend with
-    /// concurrent writers.
-    fn try_size(&self) -> Option<u64> {
-        let buffer = self.buffer.try_read().ok()?;
-        Some(buffer.size())
+    /// Returns the logical size of the blob.
+    const fn try_size(&self) -> Option<u64> {
+        Some(self.buffer.size())
     }
 
     /// Read into `buf` if it can be done synchronously (e.g. without I/O), returning `false` otherwise.
@@ -689,9 +647,7 @@ impl<B: Blob> Shared<B> {
         let Some(end_offset) = offset.checked_add(buf.len() as u64) else {
             return false;
         };
-        let Ok(buffer) = self.buffer.try_read() else {
-            return false;
-        };
+        let buffer = &self.buffer;
         if offset < buffer.offset || end_offset > buffer.size() {
             return false;
         }
@@ -728,7 +684,7 @@ impl<B: Blob> Shared<B> {
             bufs.truncate(0);
             return Ok((bufs, 0));
         }
-        let blob_size = self.size().await;
+        let blob_size = self.size();
         let available = (blob_size.saturating_sub(logical_offset) as usize).min(len);
         if available == 0 {
             return Err(Error::BlobInsufficientLength);
@@ -754,8 +710,7 @@ impl<B: Blob> Shared<B> {
         offsets: &[u64],
         item_size: NonZeroUsize,
     ) -> Result<usize, Error> {
-        // Acquire the buffer lock once for all items.
-        let buffer = self.buffer.read().await;
+        let buffer = &self.buffer;
         super::validate_read_many_into(buf.len(), offsets, item_size, buffer.size())?;
         if offsets.is_empty() {
             return Ok(0);
@@ -765,7 +720,6 @@ impl<B: Blob> Shared<B> {
         // (slice, offset) pairs for cache/blob reads.
         let mut cache_ranges =
             super::split_read_many(buf, offsets, item_size, buffer.offset, buffer.as_ref());
-        drop(buffer);
 
         if cache_ranges.is_empty() {
             return Ok(offsets.len());
@@ -780,12 +734,11 @@ impl<B: Blob> Shared<B> {
         }
 
         // Slow path: read only the ranges that had cache misses, concurrently.
-        let blob_guard = self.blob_state.read().await;
         let mut reads = cache_ranges
             .iter_mut()
             .map(|(item_buf, offset)| {
                 self.cache_ref
-                    .read(&blob_guard.blob, self.id, item_buf, *offset)
+                    .read(&self.blob_state.blob, self.id, item_buf, *offset)
             })
             .collect::<FuturesUnordered<_>>();
         while let Some(result) = reads.next().await {
@@ -805,8 +758,7 @@ impl<B: Blob> Shared<B> {
             .checked_add(buf.len() as u64)
             .ok_or(Error::OffsetOverflow)?;
 
-        // Acquire a read lock on the buffer.
-        let buffer = self.buffer.read().await;
+        let buffer = &self.buffer;
 
         // If the data required is beyond the size of the blob, return an error.
         if end_offset > buffer.size() {
@@ -827,15 +779,11 @@ impl<B: Blob> Shared<B> {
             dst_start
         };
 
-        // Release buffer lock before potential I/O.
-        drop(buffer);
-
         if remaining == 0 {
             return Ok(());
         }
 
-        // Fast path: try to read *only* from page cache without acquiring blob lock. This allows
-        // concurrent reads even while a flush is in progress.
+        // Fast path: try to read only from the page cache.
         let cached = self
             .cache_ref
             .read_cached(self.id, &mut buf[..remaining], logical_offset);
@@ -845,16 +793,13 @@ impl<B: Blob> Shared<B> {
             return Ok(());
         }
 
-        // Slow path: cache miss (partial or full), acquire blob read lock to ensure any in-flight
-        // write completes before we read from the blob.
-        let blob_guard = self.blob_state.read().await;
-
+        // Slow path: cache miss (partial or full), read from the blob.
         // Read remaining bytes that were not already obtained from the earlier cache read.
         let uncached_offset = logical_offset + cached as u64;
         let uncached_len = remaining - cached;
         self.cache_ref
             .read(
-                &blob_guard.blob,
+                &self.blob_state.blob,
                 self.id,
                 &mut buf[cached..cached + uncached_len],
                 uncached_offset,
@@ -1129,30 +1074,27 @@ impl<B: Blob> Shared<B> {
     ///
     /// This is not a durable operation. Buffered data may be plainly written so the replay can
     /// read it, but callers must still use [`sync`](Self::sync) if that data must survive a crash.
-    async fn replay(&self, buffer_size: NonZeroUsize) -> Result<Replay<B>, Error> {
+    async fn replay(&mut self, buffer_size: NonZeroUsize) -> Result<Replay<B>, Error> {
         let logical_page_size = self.cache_ref.page_size();
         let logical_page_size_nz =
             NonZeroU16::new(logical_page_size as u16).expect("page_size is non-zero");
 
         // Flush any buffered data (without fsync) so the reader sees all written data.
-        {
-            let buf_guard = self.buffer.write().await;
-            self.flush_internal(buf_guard, true, false).await?;
-        }
+        self.flush_internal(true, false).await?;
 
         // Convert buffer size (bytes) to page count
         let physical_page_size = logical_page_size + CHECKSUM_SIZE;
         let prefetch_pages = buffer_size.get() / physical_page_size as usize;
         let prefetch_pages = prefetch_pages.max(1); // At least 1 page
-        let blob_guard = self.blob_state.read().await;
+        let blob_state = &self.blob_state;
 
         // Compute both physical and logical blob sizes.
         let (physical_blob_size, logical_blob_size) =
-            blob_guard.partial_page_state.as_ref().map_or_else(
+            blob_state.partial_page_state.as_ref().map_or_else(
                 || {
                     // All pages are full.
-                    let physical = physical_page_size * blob_guard.current_page;
-                    let logical = logical_page_size * blob_guard.current_page;
+                    let physical = physical_page_size * blob_state.current_page;
+                    let logical = logical_page_size * blob_state.current_page;
                     (physical, logical)
                 },
                 |crc_record| {
@@ -1160,21 +1102,52 @@ impl<B: Blob> Shared<B> {
                     let (partial_len, _) = crc_record.get_crc();
                     let partial_len = partial_len as u64;
                     // Physical: all pages including the partial one (which is padded to full size).
-                    let physical = physical_page_size * (blob_guard.current_page + 1);
+                    let physical = physical_page_size * (blob_state.current_page + 1);
                     // Logical: full pages before this + partial page's actual data length.
-                    let logical = logical_page_size * blob_guard.current_page + partial_len;
+                    let logical = logical_page_size * blob_state.current_page + partial_len;
                     (physical, logical)
                 },
             );
 
         let reader = PageReader::new(
-            blob_guard.blob.clone(),
+            blob_state.blob.clone(),
             physical_blob_size,
             logical_blob_size,
             prefetch_pages,
             logical_page_size_nz,
         );
         Ok(Replay::new(reader))
+    }
+
+    /// Capture an owned, read-only [`super::Sealed`] snapshot of the current tail without
+    /// consuming the writer or flushing.
+    ///
+    /// The entire current write buffer is copied into the sealed handle's partial page (a
+    /// page-aligned `partial_offset`). The buffered bytes are unflushed, so they cannot be served
+    /// from the blob; copying them makes the snapshot self-contained. Full pages below the buffer
+    /// are read from the shared page cache (falling back to the blob) exactly as for any sealed
+    /// blob. Appends-only means those pages never change under the snapshot.
+    fn snapshot(&self) -> super::Sealed<B> {
+        let size = self.buffer.size();
+        let partial_page = if self.buffer.is_empty() {
+            None
+        } else {
+            let mut copy = self.cache_ref.pool().alloc(self.buffer.len());
+            copy.put_slice(self.buffer.as_ref());
+            Some(copy.freeze())
+        };
+        debug_assert_eq!(
+            size - partial_page.as_ref().map_or(0, |p| p.len() as u64),
+            self.blob_state.current_page * self.cache_ref.page_size(),
+            "snapshot partial_offset must be page-aligned"
+        );
+        super::Sealed::new(
+            self.blob_state.blob.clone(),
+            size,
+            partial_page,
+            self.cache_ref.clone(),
+            self.id,
+        )
     }
 }
 
@@ -1184,19 +1157,16 @@ impl<B: Blob> Shared<B> {
     /// A single physical write can be persisted with [`Blob::write_at_sync`]. If there
     /// are earlier unsynced mutations, or if the flush emits multiple physical writes,
     /// durability is completed with [`Blob::sync`].
-    async fn sync(&self) -> Result<(), Error> {
+    async fn sync(&mut self) -> Result<(), Error> {
         // Flush any buffered data, including any partial page.
-        let buf_guard = self.buffer.write().await;
-
         // A single emitted write can be made durable directly during the flush.
-        if self.flush_internal(buf_guard, true, true).await? {
+        if self.flush_internal(true, true).await? {
             return Ok(());
         }
 
         // Otherwise, the flush either had no bytes to write or used plain writes. Sync only if a
         // durability barrier is still pending.
-        let mut blob_state = self.blob_state.write().await;
-        blob_state.sync().await
+        self.blob_state.sync().await
     }
 
     /// Resize the blob to the provided logical `size`.
@@ -1209,8 +1179,8 @@ impl<B: Blob> Shared<B> {
     /// - Concurrent mutable operations (append, resize) are not supported and will cause data loss.
     /// - Concurrent readers which try to read past the new size during the resize may error.
     /// - The resize is not guaranteed durable until the next sync.
-    async fn resize(&self, size: u64) -> Result<(), Error> {
-        let current_size = self.size().await;
+    async fn resize(&mut self, size: u64) -> Result<(), Error> {
+        let current_size = self.size();
         if size == current_size {
             return Ok(());
         }
@@ -1227,8 +1197,8 @@ impl<B: Blob> Shared<B> {
         self.shrink(size).await
     }
 
-    /// Coordinate the locking and dispatch logic for shrinking the blob.
-    async fn shrink(&self, target_size: u64) -> Result<(), Error> {
+    /// Coordinate the dispatch logic for shrinking the blob.
+    async fn shrink(&mut self, target_size: u64) -> Result<(), Error> {
         let logical_page_size = self.cache_ref.page_size();
         let physical_page_size = logical_page_size
             .checked_add(CHECKSUM_SIZE)
@@ -1236,10 +1206,6 @@ impl<B: Blob> Shared<B> {
 
         // Flush any buffered data first to ensure we have a consistent state on disk.
         self.sync().await?;
-
-        // Acquire both locks to prevent concurrent operations.
-        let mut buf_guard = self.buffer.write().await;
-        let mut blob_guard = self.blob_state.write().await;
 
         // Calculate the physical size needed for the new logical size.
         let full_pages = target_size / logical_page_size;
@@ -1253,14 +1219,14 @@ impl<B: Blob> Shared<B> {
         let tail_offset = full_pages
             .checked_mul(logical_page_size)
             .ok_or(Error::OffsetOverflow)?;
-        let current_physical_size = if blob_guard.partial_page_state.is_some() {
-            blob_guard
+        let current_physical_size = if self.blob_state.partial_page_state.is_some() {
+            self.blob_state
                 .current_page
                 .checked_add(1)
                 .and_then(|pages| pages.checked_mul(physical_page_size))
                 .ok_or(Error::OffsetOverflow)?
         } else {
-            blob_guard
+            self.blob_state
                 .current_page
                 .checked_mul(physical_page_size)
                 .ok_or(Error::OffsetOverflow)?
@@ -1269,7 +1235,7 @@ impl<B: Blob> Shared<B> {
         // A logical shrink can leave the physical page count unchanged. Only real physical
         // resizes need to create a pending sync.
         if new_physical_size != current_physical_size {
-            blob_guard.resize(new_physical_size).await?;
+            self.blob_state.resize(new_physical_size).await?;
         }
 
         // Evict cached pages at or beyond the new full-page boundary. The page at
@@ -1280,30 +1246,28 @@ impl<B: Blob> Shared<B> {
         self.cache_ref.invalidate_from(self.id, full_pages);
 
         if partial_bytes > 0 {
-            return self
-                .shrink_to_partial(
-                    &mut buf_guard,
-                    &mut blob_guard,
-                    full_pages,
-                    partial_bytes,
-                    logical_page_size,
-                    tail_offset,
-                )
-                .await;
+            return Self::shrink_to_partial(
+                &mut self.buffer,
+                &mut self.blob_state,
+                full_pages,
+                partial_bytes,
+                logical_page_size,
+                tail_offset,
+            )
+            .await;
         }
 
         // Shrink the blob to a page boundary, which requires no CRC-slot rewrite.
-        blob_guard.partial_page_state = None;
-        blob_guard.current_page = full_pages;
-        buf_guard.offset = tail_offset;
-        buf_guard.clear();
+        self.blob_state.partial_page_state = None;
+        self.blob_state.current_page = full_pages;
+        self.buffer.offset = tail_offset;
+        self.buffer.clear();
 
         Ok(())
     }
 
     /// Perform a shrink to a partial page tip and make the shorter CRC slot authoritative.
     async fn shrink_to_partial(
-        &self,
         buf_guard: &mut Buffer,
         blob_guard: &mut BlobState<B>,
         full_pages: u64,
@@ -1354,83 +1318,15 @@ impl<B: Blob> Shared<B> {
     }
 }
 
-/// A reader from a cache-wrapped [Blob].
-/// Readers observe bytes that are buffered but not yet flushed, and remain valid after
-/// [Writer::seal] consumes the writer.
-pub struct Reader<B: Blob> {
-    shared: Arc<Shared<B>>,
-}
-
-impl<B: Blob> Clone for Reader<B> {
-    fn clone(&self) -> Self {
-        Self {
-            shared: self.shared.clone(),
-        }
-    }
-}
-
-impl<B: Blob> Reader<B> {
-    /// Returns the logical size of the blob. This accounts for both written and buffered data.
-    pub async fn size(&self) -> u64 {
-        self.shared.size().await
-    }
-
-    /// Returns the logical size of the blob if it can be observed without waiting.
-    pub fn try_size(&self) -> Option<u64> {
-        self.shared.try_size()
-    }
-
-    /// Read into `buf` if it can be done synchronously (e.g. without I/O), returning `false`
-    /// otherwise.
-    ///
-    /// Returns `true` only if all `buf.len()` bytes were satisfied. When `false` is returned, the
-    /// contents of `buf` are unspecified.
-    pub fn try_read_sync(&self, offset: u64, buf: &mut [u8]) -> bool {
-        self.shared.try_read_sync(offset, buf)
-    }
-
-    /// Read exactly `len` immutable bytes starting at `offset`.
-    pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
-        self.shared.read_at(offset, len).await
-    }
-
-    /// Reads up to `len` bytes starting at `logical_offset`, but only as many as are available.
-    pub async fn read_up_to(
-        &self,
-        logical_offset: u64,
-        len: usize,
-        bufs: impl Into<IoBufMut> + Send,
-    ) -> Result<(IoBufMut, usize), Error> {
-        self.shared.read_up_to(logical_offset, len, bufs).await
-    }
-
-    /// Read multiple fixed-size items at sorted byte offsets into a contiguous caller buffer.
-    ///
-    /// `buf` must be exactly `offsets.len() * item_size` bytes. All offsets must be sorted,
-    /// non-overlapping, and within bounds.
-    ///
-    /// Returns the number of items fully served without a blob read (from the tip buffer and the
-    /// page cache). The remaining items required at least one blob read.
-    pub async fn read_many_into(
-        &self,
-        buf: &mut [u8],
-        offsets: &[u64],
-        item_size: NonZeroUsize,
-    ) -> Result<usize, Error> {
-        self.shared.read_many_into(buf, offsets, item_size).await
-    }
-
-    /// Reads bytes starting at `logical_offset` into `buf`.
-    pub async fn read_into(&self, buf: &mut [u8], logical_offset: u64) -> Result<(), Error> {
-        self.shared.read_into(buf, logical_offset).await
-    }
-}
-
 /// Unique writer to a cache-wrapped [Blob].
-/// At most one [Writer] exists per wrapped blob.
-/// Shared read-only access is available through [Writer::reader].
+///
+/// At most one [Writer] exists per wrapped blob and it owns the blob's state exclusively:
+/// appending, syncing, resizing, and replaying take `&mut self`. Reads take `&self` and may run
+/// when the writer is not being mutated. A long-lived, owned read snapshot of the current contents
+/// is taken via [Writer::snapshot], and [Writer::seal] consumes the writer into an immutable
+/// [`super::Sealed`] handle.
 pub struct Writer<B: Blob> {
-    shared: Arc<Shared<B>>,
+    shared: Shared<B>,
 }
 
 impl<B: Blob> Writer<B> {
@@ -1445,32 +1341,33 @@ impl<B: Blob> Writer<B> {
         cache_ref: CacheRef,
     ) -> Result<Self, Error> {
         Ok(Self {
-            shared: Arc::new(Shared::new(blob, original_blob_size, capacity, cache_ref).await?),
+            shared: Shared::new(blob, original_blob_size, capacity, cache_ref).await?,
         })
     }
 
-    /// Create a read-only [Reader] sharing this writer's state.
-    pub fn reader(&self) -> Reader<B> {
-        Reader {
-            shared: self.shared.clone(),
-        }
+    /// Capture an owned, read-only [`super::Sealed`] snapshot of the blob's current contents.
+    ///
+    /// The snapshot is independent of the writer: subsequent appends do not change what it reads.
+    /// It is the way to obtain a long-lived read handle now that the writer is exclusively owned.
+    pub fn snapshot(&self) -> super::Sealed<B> {
+        self.shared.snapshot()
     }
 
     /// Append `buf` to the logical end of the blob, returning the logical offset at which the
     /// first byte was written.
-    pub async fn append(&self, buf: &[u8]) -> Result<u64, Error> {
+    pub async fn append(&mut self, buf: &[u8]) -> Result<u64, Error> {
         self.shared.append(buf).await
     }
 
     /// Append all bytes in `buf` to the logical end of the blob, returning the logical offset at
     /// which the first byte was written. Large appends write whole pages directly to the
     /// underlying blob instead of staging them in the write buffer.
-    pub async fn append_owned(&self, buf: IoBuf) -> Result<u64, Error> {
+    pub async fn append_owned(&mut self, buf: IoBuf) -> Result<u64, Error> {
         self.shared.append_owned(buf).await
     }
 
     /// Flushes buffered data and makes all pending mutations durable.
-    pub async fn sync(&self) -> Result<(), Error> {
+    pub async fn sync(&mut self) -> Result<(), Error> {
         self.shared.sync().await
     }
 
@@ -1478,15 +1375,14 @@ impl<B: Blob> Writer<B> {
     ///
     /// # Warnings
     ///
-    /// - Concurrent readers which try to read past the new size during the resize may error.
     /// - The resize is not guaranteed durable until the next sync.
-    pub async fn resize(&self, size: u64) -> Result<(), Error> {
+    pub async fn resize(&mut self, size: u64) -> Result<(), Error> {
         self.shared.resize(size).await
     }
 
     /// Returns a [Replay] for sequentially reading all logical bytes of the blob. Flushes any
     /// buffered bytes (without fsync) so the replay observes them.
-    pub async fn replay(&self, buffer_size: NonZeroUsize) -> Result<Replay<B>, Error> {
+    pub async fn replay(&mut self, buffer_size: NonZeroUsize) -> Result<Replay<B>, Error> {
         self.shared.replay(buffer_size).await
     }
 
@@ -1496,39 +1392,31 @@ impl<B: Blob> Writer<B> {
     /// Buffered bytes (full and partial pages) are written to the underlying blob, but the blob is
     /// not fsynced. The returned [`super::Sealed`] handle can be made durable later via
     /// [`super::Sealed::sync`].
-    ///
-    /// Outstanding [Reader]s remain valid: they continue to read the now-frozen shared
-    /// state, which can no longer change because no write handle exists.
-    pub async fn seal(self) -> Result<super::Sealed<B>, Error> {
+    pub async fn seal(mut self) -> Result<super::Sealed<B>, Error> {
         // Flush all buffered data (including the partial page) to the blob without an fsync. This
         // mirrors the pre-flush done by [`Self::replay`].
-        {
-            let buf_guard = self.shared.buffer.write().await;
-            self.shared.flush_internal(buf_guard, true, false).await?;
-        }
+        self.shared.flush_internal(true, false).await?;
 
         // After flush, the buffer holds at most the partial-page logical bytes and `blob_state`
         // reflects the on-disk state of that page.
-        let buffer = self.shared.buffer.read().await;
-        let blob_state = self.shared.blob_state.read().await;
         let logical_page_size = self.shared.cache_ref.page_size();
-        let full_pages = blob_state.current_page;
+        let full_pages = self.shared.blob_state.current_page;
         assert_eq!(
             full_pages.checked_mul(logical_page_size),
-            Some(buffer.offset),
+            Some(self.shared.buffer.offset),
             "flushed page count is inconsistent with the buffer offset"
         );
         // Copy the partial page into a precisely-sized allocation so the sealed handle does not
         // keep the (much larger) append buffer alive.
-        let partial_page = if buffer.is_empty() {
+        let partial_page = if self.shared.buffer.is_empty() {
             None
         } else {
-            let mut copy = self.shared.cache_ref.pool().alloc(buffer.len());
-            copy.put_slice(buffer.as_ref());
+            let mut copy = self.shared.cache_ref.pool().alloc(self.shared.buffer.len());
+            copy.put_slice(self.shared.buffer.as_ref());
             Some(copy.freeze())
         };
-        let size = buffer.size();
-        let blob = blob_state.blob.clone();
+        let size = self.shared.buffer.size();
+        let blob = self.shared.blob_state.blob.clone();
 
         Ok(super::Sealed::new(
             blob,
@@ -1540,12 +1428,13 @@ impl<B: Blob> Writer<B> {
     }
 
     /// Returns the logical size of the blob. This accounts for both written and buffered data.
+    #[allow(clippy::unused_async)]
     pub async fn size(&self) -> u64 {
-        self.shared.size().await
+        self.shared.size()
     }
 
     /// Returns the logical size of the blob if it can be observed without waiting.
-    pub fn try_size(&self) -> Option<u64> {
+    pub const fn try_size(&self) -> Option<u64> {
         self.shared.try_size()
     }
 
@@ -1596,7 +1485,7 @@ impl<B: Blob> Writer<B> {
 
     /// Page-cache id used for reads. Exposed for tests.
     #[cfg(test)]
-    pub(super) fn cache_id(&self) -> u64 {
+    pub(super) const fn cache_id(&self) -> u64 {
         self.shared.cache_id()
     }
 }
@@ -1628,7 +1517,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rmany").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1651,7 +1540,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rmany").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1685,7 +1574,7 @@ mod tests {
                 .await
                 .unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1708,7 +1597,7 @@ mod tests {
                 .unwrap();
             // A one-page cache lets us prime the first page while leaving the second uncached.
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(1));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1732,7 +1621,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rmany").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1764,7 +1653,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rmany").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1800,7 +1689,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rmany").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1823,7 +1712,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rmany").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1846,7 +1735,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rmany").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1889,7 +1778,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rmany").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1932,7 +1821,7 @@ mod tests {
             let (blob, blob_size) = context.open("test_partition", b"rmany").await.unwrap();
             // Small cache: only 2 pages, so we can force eviction.
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(2));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -1998,7 +1887,7 @@ mod tests {
                 .unwrap();
             // Single-page cache so residency is deterministic.
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(1));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -2053,7 +1942,7 @@ mod tests {
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
 
             // Create a Writer.
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -2087,7 +1976,7 @@ mod tests {
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
 
             // Create a Writer.
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -2128,7 +2017,7 @@ mod tests {
             let (blob, blob_size) = context.open("test_partition", b"test_blob").await.unwrap();
             // Physical page = 103 logical + 12 Checksum = 115 bytes (padded partial page)
             assert_eq!(blob_size, 115);
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             assert_eq!(append.size().await, 10); // CRC should be stripped after verification
@@ -2156,7 +2045,7 @@ mod tests {
             let (blob, blob_size) = context.open("test_partition", b"test_blob").await.unwrap();
             // 2 physical pages: 2 * 115 = 230 bytes
             assert_eq!(blob_size, 230);
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             assert_eq!(append.size().await, 110);
@@ -2203,7 +2092,7 @@ mod tests {
                 .await
                 .unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -2216,7 +2105,7 @@ mod tests {
             assert_eq!(append.size().await, 500);
 
             // The buffered suffix is a copy, not a view that would pin the input allocation.
-            let tip_ptr = append.shared.buffer.read().await.as_ref().as_ptr() as usize;
+            let tip_ptr = append.shared.buffer.as_ref().as_ptr() as usize;
             assert!(!src_range.contains(&tip_ptr));
 
             // The directly written pages populate the page cache, exactly as a buffered flush
@@ -2263,7 +2152,7 @@ mod tests {
                 .await
                 .unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -2289,7 +2178,7 @@ mod tests {
                 .open("test_partition", b"owned_partial")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             assert_eq!(append.size().await, 50);
@@ -2329,7 +2218,7 @@ mod tests {
                 .await
                 .unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -2370,7 +2259,7 @@ mod tests {
                 .await
                 .unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -2421,7 +2310,7 @@ mod tests {
                 .open("test_partition", b"phys_direct")
                 .await
                 .unwrap();
-            let direct = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut direct = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             direct
@@ -2436,7 +2325,7 @@ mod tests {
                 .open("test_partition", b"phys_buffered")
                 .await
                 .unwrap();
-            let buffered = Writer::new(blob, size, BUFFER_SIZE, cache_ref)
+            let mut buffered = Writer::new(blob, size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
             for chunk in data.chunks(10) {
@@ -2471,7 +2360,7 @@ mod tests {
                 .await
                 .unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -2484,7 +2373,7 @@ mod tests {
             assert_eq!(append.size().await, 530);
 
             // Only the partial-page suffix remains buffered (530 = 5 full pages + 15 bytes).
-            assert_eq!(append.shared.buffer.read().await.len(), 15);
+            assert_eq!(append.shared.buffer.len(), 15);
 
             let read_buf = append.read_at(0, 530).await.unwrap().coalesce();
             assert_eq!(read_buf, &all[..]);
@@ -2524,7 +2413,7 @@ mod tests {
                 .unwrap();
             assert_eq!(blob_size, 0);
 
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -2558,7 +2447,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let blob = SyncTrackingBlob::new();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -2602,7 +2491,7 @@ mod tests {
             let name = b"failed_range_sync";
             let (blob, size) = context.open("test_partition", name).await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -2625,7 +2514,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let blob = SyncTrackingBlob::new();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -2678,7 +2567,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let blob = SyncTrackingBlob::new();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -2711,7 +2600,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let blob = SyncTrackingBlob::new();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -2730,7 +2619,7 @@ mod tests {
             assert_eq!(range_syncs, 0);
 
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let reopened = Writer::new(blob.clone(), blob.size(), BUFFER_SIZE, cache_ref)
+            let mut reopened = Writer::new(blob.clone(), blob.size(), BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
             assert_eq!(reopened.size().await, b"replayed".len() as u64);
@@ -2750,7 +2639,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let blob = SyncTrackingBlob::new();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
             append.sync().await.unwrap();
@@ -2761,7 +2650,7 @@ mod tests {
             blob.write_at(blob.size(), b"junk").await.unwrap();
 
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let reopened = Writer::new(blob.clone(), blob.size(), BUFFER_SIZE, cache_ref)
+            let mut reopened = Writer::new(blob.clone(), blob.size(), BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
             assert_eq!(reopened.size().await, b"valid".len() as u64);
@@ -2786,7 +2675,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let blob = SyncTrackingBlob::new();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
             append.sync().await.unwrap();
@@ -2839,7 +2728,7 @@ mod tests {
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
 
             // Create a Writer and write some data.
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
             append.append(&[1, 2, 3, 4]).await.unwrap();
@@ -3127,7 +3016,7 @@ mod tests {
 
             // === Step 1: Write 10 bytes → slot 0 authoritative (len=10) ===
             let (blob, _) = context.open("test_partition", b"slot1_prot").await.unwrap();
-            let append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append.append(&(1..=10).collect::<Vec<u8>>()).await.unwrap();
@@ -3136,7 +3025,7 @@ mod tests {
 
             // === Step 2: Extend to 30 bytes → slot 1 authoritative (len=30) ===
             let (blob, size) = context.open("test_partition", b"slot1_prot").await.unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append
@@ -3187,7 +3076,7 @@ mod tests {
             assert_eq!(slot0_mangled, DUMMY_MARKER, "Mangle failed");
 
             // === Step 4: Extend to 50 bytes → new CRC goes to slot 0, slot 1 protected ===
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append
@@ -3253,7 +3142,7 @@ mod tests {
 
             // === Step 1: Write 10 bytes → slot 0 authoritative (len=10) ===
             let (blob, _) = context.open("test_partition", b"slot0_prot").await.unwrap();
-            let append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append.append(&(1..=10).collect::<Vec<u8>>()).await.unwrap();
@@ -3262,7 +3151,7 @@ mod tests {
 
             // === Step 2: Extend to 30 bytes → slot 1 authoritative (len=30) ===
             let (blob, size) = context.open("test_partition", b"slot0_prot").await.unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append
@@ -3274,7 +3163,7 @@ mod tests {
 
             // === Step 3: Extend to 50 bytes → slot 0 authoritative (len=50) ===
             let (blob, size) = context.open("test_partition", b"slot0_prot").await.unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append
@@ -3325,7 +3214,7 @@ mod tests {
             assert_eq!(slot1_mangled, DUMMY_MARKER, "Mangle failed");
 
             // === Step 5: Extend to 70 bytes → new CRC goes to slot 1, slot 0 protected ===
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append
@@ -3392,7 +3281,7 @@ mod tests {
                 .open("test_partition", b"prefix_test")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             let data1: Vec<u8> = (1..=20).collect();
@@ -3420,7 +3309,7 @@ mod tests {
             blob.sync().await.unwrap();
 
             // === Step 3: Extend to 40 bytes ===
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append
@@ -3478,7 +3367,7 @@ mod tests {
 
             // === Step 1: Write 50 bytes → slot 0 authoritative ===
             let (blob, _) = context.open("test_partition", b"boundary").await.unwrap();
-            let append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append.append(&(1..=50).collect::<Vec<u8>>()).await.unwrap();
@@ -3487,7 +3376,7 @@ mod tests {
 
             // === Step 2: Extend to 80 bytes → slot 1 authoritative ===
             let (blob, size) = context.open("test_partition", b"boundary").await.unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append
@@ -3523,7 +3412,7 @@ mod tests {
             blob.sync().await.unwrap();
 
             // === Step 3: Extend past page boundary (80 + 40 = 120, PAGE_SIZE=103) ===
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append
@@ -3609,7 +3498,7 @@ mod tests {
                 .open("test_partition", b"crc_fallback")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             let data1: Vec<u8> = (1..=10).collect();
@@ -3622,7 +3511,7 @@ mod tests {
                 .open("test_partition", b"crc_fallback")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append
@@ -3731,7 +3620,7 @@ mod tests {
                 .open("test_partition", b"non_last_page")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, 0, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append.append(&(1..=10).collect::<Vec<u8>>()).await.unwrap();
@@ -3743,7 +3632,7 @@ mod tests {
                 .open("test_partition", b"non_last_page")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             // Add bytes 11 through 103 (93 more bytes)
@@ -3774,7 +3663,7 @@ mod tests {
             assert!(crc.len2 > crc.len1, "Slot 1 should be authoritative");
 
             // === Step 3: Extend past page boundary (add 10 more bytes for total of 113) ===
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             // Add bytes 104 through 113 (10 more bytes, now on page 1)
@@ -3852,7 +3741,7 @@ mod tests {
                 .open("test_partition", b"non_last_page")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             let mut replay = append.replay(NZUsize!(1024)).await.unwrap();
@@ -3882,7 +3771,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -3910,7 +3799,7 @@ mod tests {
 
             // Open the blob - Writer::new() validates the LAST page (page 2), which is still valid.
             // So it should open successfully with size 250.
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             assert_eq!(append.size().await, 250);
@@ -3939,7 +3828,7 @@ mod tests {
                 .open("test_partition", b"resize_invalidates_cache")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -3980,7 +3869,7 @@ mod tests {
                 .open("test_partition", b"resize_same_size")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
 
@@ -4009,7 +3898,7 @@ mod tests {
                 .open("test_partition", b"same_page_shrink")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -4046,7 +3935,7 @@ mod tests {
                 .open("test_partition", b"same_page_shrink_interrupted")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append.append(&data[..40]).await.unwrap();
@@ -4062,7 +3951,7 @@ mod tests {
             let faulty_blob = PartialWriteBlob::new(blob, 1, 3);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
-            let append = Writer::new(faulty_blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(faulty_blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -4103,7 +3992,7 @@ mod tests {
                 .open("test_partition", b"same_page_shrink_len_stage")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append.append(&data[..255]).await.unwrap();
@@ -4119,7 +4008,7 @@ mod tests {
             let faulty_blob = PartialWriteBlob::new(blob, 2, 1);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
-            let append = Writer::new(faulty_blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(faulty_blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -4159,7 +4048,7 @@ mod tests {
             let faulty_blob = PartialWriteBlob::new(blob.clone(), 5, 3);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
-            let append = Writer::new(faulty_blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(faulty_blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append.append(&data[..48]).await.unwrap();
@@ -4219,7 +4108,7 @@ mod tests {
                 .open("test_partition", b"full_page_to_partial")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append.append(&data).await.unwrap();
@@ -4255,7 +4144,7 @@ mod tests {
                 .open("test_partition", b"full_page_to_partial_interrupted")
                 .await
                 .unwrap();
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             append.append(&data).await.unwrap();
@@ -4269,7 +4158,7 @@ mod tests {
             let faulty_blob = PartialWriteBlob::new(blob, 1, 3);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
-            let append = Writer::new(faulty_blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(faulty_blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -4317,7 +4206,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let append = Writer::new(blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             // Put the old authoritative CRC in slot 1, so the shorter CRC will be staged in slot
@@ -4338,7 +4227,7 @@ mod tests {
             let faulty_blob = PartialWriteBlob::new(blob, 3, 1);
             let write_count = faulty_blob.write_count();
             let failed_write_len = faulty_blob.failed_write_len();
-            let append = Writer::new(faulty_blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(faulty_blob, size, LARGE_BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -4375,7 +4264,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let blob = SyncTrackingBlob::new();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
             append.sync().await.unwrap();
@@ -4401,7 +4290,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let blob = SyncTrackingBlob::new();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
             append.sync().await.unwrap();
@@ -4442,7 +4331,7 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let blob = SyncTrackingBlob::new();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
+            let mut append = Writer::new(blob.clone(), 0, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
             append.sync().await.unwrap();
@@ -4489,7 +4378,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -4504,7 +4393,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
             assert_eq!(append.size().await, 5);
@@ -4532,7 +4421,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -4602,7 +4491,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
+            let mut append = Writer::new(blob, size, BUFFER_SIZE, cache_ref.clone())
                 .await
                 .unwrap();
 
@@ -4656,21 +4545,20 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rdr_buf").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let writer = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut writer = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
-            let reader = writer.reader();
 
             let data: Vec<u8> = (0u8..50).collect();
             writer.append(&data).await.unwrap();
 
-            // No flush or sync has happened; the reader must still see the bytes.
-            assert_eq!(reader.size().await, 50);
-            let read = reader.read_at(0, 50).await.unwrap().coalesce();
+            // No flush or sync has happened; reads must still see the buffered bytes.
+            assert_eq!(writer.size().await, 50);
+            let read = writer.read_at(0, 50).await.unwrap().coalesce();
             assert_eq!(read.as_ref(), data.as_slice());
 
             let mut buf = vec![0u8; 10];
-            assert!(reader.try_read_sync(20, &mut buf));
+            assert!(writer.try_read_sync(20, &mut buf));
             assert_eq!(buf, data[20..30]);
         });
     }
@@ -4683,30 +4571,29 @@ mod tests {
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context.open("test_partition", b"rdr_rsz").await.unwrap();
             let cache_ref = CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(BUFFER_SIZE));
-            let writer = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+            let mut writer = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
                 .await
                 .unwrap();
-            let reader = writer.reader();
 
             let page_size = PAGE_SIZE.get() as usize;
             let data: Vec<u8> = (0u8..=255).cycle().take(page_size * 2).collect();
             writer.append(&data).await.unwrap();
             writer.sync().await.unwrap();
-            assert_eq!(reader.size().await, (page_size * 2) as u64);
+            assert_eq!(writer.size().await, (page_size * 2) as u64);
 
-            // Shrink below the reader's last observed size.
+            // Shrink below the last observed size.
             let new_size = (page_size / 2) as u64;
             writer.resize(new_size).await.unwrap();
 
             // Reads past the new size fail cleanly.
-            let err = reader
+            let err = writer
                 .read_at(new_size, page_size)
                 .await
                 .expect_err("read past resized end must fail");
             assert!(matches!(err, crate::Error::BlobInsufficientLength));
 
             // Reads within the new size return the retained prefix, not stale cached bytes.
-            let read = reader
+            let read = writer
                 .read_at(0, new_size as usize)
                 .await
                 .unwrap()

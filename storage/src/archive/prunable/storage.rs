@@ -14,7 +14,7 @@ use commonware_runtime::{
     Buf, BufMut, BufferPooler, Metrics, Storage,
 };
 use commonware_utils::Array;
-use futures::{future::try_join_all, pin_mut, StreamExt};
+use futures::{pin_mut, StreamExt};
 use std::collections::{btree_map, BTreeMap, BTreeSet};
 use tracing::debug;
 
@@ -168,7 +168,7 @@ impl<T: Translator, E: BufferPooler + Storage + Metrics, K: Array, V: CodecShare
             compression: cfg.compression,
             codec_config: cfg.codec_config,
         };
-        let oversized: Oversized<E, Record<K>, V> =
+        let mut oversized: Oversized<E, Record<K>, V> =
             Oversized::init(context.child("oversized"), oversized_cfg).await?;
 
         // Initialize keys and replay index journal (no values read!)
@@ -433,9 +433,10 @@ impl<T: Translator, E: BufferPooler + Storage + Metrics, K: Array, V: CodecShare
         let pending: Vec<u64> = self.pending.iter().copied().collect();
         self.syncs.inc_by(pending.len() as u64);
 
-        // Sync oversized journal (handles both index and values)
-        let syncs: Vec<_> = pending.iter().map(|s| self.oversized.sync(*s)).collect();
-        try_join_all(syncs).await?;
+        // Sync oversized journal (handles both index and values). Sequential: `sync` is `&mut`.
+        for s in &pending {
+            self.oversized.sync(*s).await?;
+        }
 
         self.pending.clear();
         Ok(())

@@ -311,7 +311,7 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
         // are fixed size, so a blob ending in fewer than `CHUNK_SIZE` trailing bytes is junk
         // from an incomplete write (the page-CRC layer surfaces it as a partial logical tail).
         // The truncation is synced before `recover_bounds` queries lengths.
-        for (&blob, writer) in &pending {
+        for (&blob, writer) in &mut pending {
             let size = writer.size().await;
             let valid_size = Self::items_to_bytes(size / Self::CHUNK_SIZE_U64)?;
             if valid_size != size {
@@ -361,7 +361,7 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
                 drop(pending.remove(&newest));
                 partition.remove(newest).await?;
             }
-            if let Some(writer) = pending.get(&tail_blob) {
+            if let Some(writer) = pending.get_mut(&tail_blob) {
                 if truncate_to < writer.size().await {
                     writer.resize(truncate_to).await.map_err(Error::Runtime)?;
                     writer.sync().await.map_err(Error::Runtime)?;
@@ -1250,7 +1250,7 @@ impl<E: Context, A: CodecFixedShared> crate::journal::contiguous::Reader for Rea
             tail_first
         };
         let tail_batches = TailReplayState::<E::Blob, A> {
-            reader: self.snapshot.tail_reader.clone(),
+            reader: self.snapshot.tail.clone(),
             positions: tail_start.max(tail_first)..self.snapshot.bounds.end,
             tail_first,
             items_per_batch: (buffer.get() / chunk_size).max(1),
@@ -1301,7 +1301,7 @@ impl<B: Blob, A: CodecFixedShared> replay::Source for BlobReplayState<B, A> {
 
 /// Replays the writable tail through the snapshot's read handle.
 struct TailReplayState<B: Blob, A> {
-    reader: paged::Reader<B>,
+    reader: paged::Sealed<B>,
     /// Positions still to emit; `positions.end` is the snapshot's size.
     positions: Range<u64>,
     /// First retained position in the tail; origin for byte offsets.
@@ -1474,7 +1474,7 @@ mod tests {
         }
 
         /// Test helper: Make one blob durable (sealed history or the tail).
-        pub(crate) async fn test_sync_blob(&self, blob: u64) -> Result<(), Error> {
+        pub(crate) async fn test_sync_blob(&mut self, blob: u64) -> Result<(), Error> {
             self.blobs.sync_blob(blob).await
         }
 
@@ -2080,7 +2080,7 @@ mod tests {
                     .open(&blob_partition(&cfg), &1u64.to_be_bytes())
                     .await
                     .expect("failed to open blob 1");
-                let append = Writer::new(blob, blob_size, 2048, cache_ref)
+                let mut append = Writer::new(blob, blob_size, 2048, cache_ref)
                     .await
                     .expect("failed to wrap blob 1");
                 append
@@ -2196,7 +2196,7 @@ mod tests {
                 .open(&blob_partition, &u64::MAX.to_be_bytes())
                 .await
                 .unwrap();
-            let append = Writer::new(blob, blob_size, 2048, cache_ref).await.unwrap();
+            let mut append = Writer::new(blob, blob_size, 2048, cache_ref).await.unwrap();
             let extra = test_digest(999);
             append.append(extra.as_ref()).await.unwrap();
             append.sync().await.unwrap();
@@ -2309,7 +2309,7 @@ mod tests {
                     .open(&blob_partition(&cfg), &2u64.to_be_bytes())
                     .await
                     .expect("failed to open blob 2");
-                let append = Writer::new(blob, blob_size, 2048, cache_ref)
+                let mut append = Writer::new(blob, blob_size, 2048, cache_ref)
                     .await
                     .expect("failed to wrap blob 2");
                 append
@@ -2650,7 +2650,7 @@ mod tests {
                     .open(&blob_partition(&cfg), &0u64.to_be_bytes())
                     .await
                     .expect("failed to open blob 0");
-                let append = Writer::new(blob, blob_size, 2048, cache_ref)
+                let mut append = Writer::new(blob, blob_size, 2048, cache_ref)
                     .await
                     .expect("failed to wrap blob 0");
                 append
@@ -4823,7 +4823,18 @@ mod tests {
         // exact hit/miss accounting over a mixed cached/uncached batch.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let cfg = test_cfg(&context, NZU64!(8));
+            // Use a cache large enough to hold the batch's whole working set. The tail blob's
+            // flushed full page is served from the page cache (the snapshot owns only the
+            // unflushed remainder), so with a too-small cache the batch's own blob reads would
+            // evict a page it later needs, making `read_many` miss a position that
+            // `try_read_sync` reports as available. Sizing the cache above the batch footprint
+            // keeps the two views consistent, so the hit/miss accounting below is exact.
+            let cfg = Config {
+                partition: "test-partition".into(),
+                items_per_blob: NZU64!(8),
+                page_cache: CacheRef::from_pooler(&context, PAGE_SIZE, NZUsize!(16)),
+                write_buffer: NZUsize!(2048),
+            };
             let mut journal = Journal::init(context.child("j"), cfg).await.unwrap();
 
             for i in 0..50u64 {

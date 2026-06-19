@@ -13,7 +13,6 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
     Blob, BufferPool, Error as RError, Metrics, Storage,
 };
-use futures::future::try_join_all;
 use std::{collections::BTreeMap, future::Future, mem::take, num::NonZeroUsize};
 use tracing::debug;
 
@@ -23,10 +22,10 @@ pub trait SectionBuffer: Send + Sync {
     fn size(&self) -> impl Future<Output = u64> + Send;
 
     /// Ensure all pending data is durably persisted.
-    fn sync(&self) -> impl Future<Output = Result<(), RError>> + Send;
+    fn sync(&mut self) -> impl Future<Output = Result<(), RError>> + Send;
 
     /// Resize the logical size of the buffer.
-    fn resize(&self, len: u64) -> impl Future<Output = Result<(), RError>> + Send;
+    fn resize(&mut self, len: u64) -> impl Future<Output = Result<(), RError>> + Send;
 }
 
 impl<B: Blob> SectionBuffer for Writer<B> {
@@ -34,11 +33,11 @@ impl<B: Blob> SectionBuffer for Writer<B> {
         Self::size(self).await
     }
 
-    async fn sync(&self) -> Result<(), RError> {
+    async fn sync(&mut self) -> Result<(), RError> {
         Self::sync(self).await
     }
 
-    async fn resize(&self, len: u64) -> Result<(), RError> {
+    async fn resize(&mut self, len: u64) -> Result<(), RError> {
         Self::resize(self, len).await
     }
 }
@@ -48,11 +47,11 @@ impl<B: Blob> SectionBuffer for Write<B> {
         Self::size(self).await
     }
 
-    async fn sync(&self) -> Result<(), RError> {
+    async fn sync(&mut self) -> Result<(), RError> {
         Self::sync(self).await
     }
 
-    async fn resize(&self, len: u64) -> Result<(), RError> {
+    async fn resize(&mut self, len: u64) -> Result<(), RError> {
         Self::resize(self, len).await
     }
 }
@@ -216,9 +215,9 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
     }
 
     /// Sync the given section to storage.
-    pub async fn sync(&self, section: u64) -> Result<(), Error> {
+    pub async fn sync(&mut self, section: u64) -> Result<(), Error> {
         self.prune_guard(section)?;
-        if let Some(blob) = self.blobs.get(&section) {
+        if let Some(blob) = self.blobs.get_mut(&section) {
             self.synced.inc();
             blob.sync().await.map_err(Error::Runtime)?;
         }
@@ -226,10 +225,16 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
     }
 
     /// Sync all sections to storage.
-    pub async fn sync_all(&self) -> Result<(), Error> {
-        let futures: Vec<_> = self.blobs.values().map(|blob| blob.sync()).collect();
-        let results = try_join_all(futures).await.map_err(Error::Runtime)?;
-        self.synced.inc_by(results.len() as u64);
+    ///
+    /// Syncs run sequentially: each section buffer's `sync` takes `&mut self`, so the prior
+    /// concurrent fan-out is no longer possible.
+    pub async fn sync_all(&mut self) -> Result<(), Error> {
+        let mut count = 0u64;
+        for blob in self.blobs.values_mut() {
+            blob.sync().await.map_err(Error::Runtime)?;
+            count += 1;
+        }
+        self.synced.inc_by(count);
         Ok(())
     }
 
@@ -289,6 +294,14 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
     /// Returns an iterator over all sections starting from `start_section`.
     pub fn sections_from(&self, start_section: u64) -> impl Iterator<Item = (&u64, &F::Buffer)> {
         self.blobs.range(start_section..)
+    }
+
+    /// Returns a mutable iterator over all sections starting from `start_section`.
+    pub fn sections_from_mut(
+        &mut self,
+        start_section: u64,
+    ) -> impl Iterator<Item = (&u64, &mut F::Buffer)> {
+        self.blobs.range_mut(start_section..)
     }
 
     /// Returns an iterator over all section numbers.
@@ -375,7 +388,7 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         }
 
         // If the section exists, truncate it to the given size
-        if let Some(blob) = self.blobs.get(&section) {
+        if let Some(blob) = self.blobs.get_mut(&section) {
             let current_size = blob.size().await;
             if size < current_size {
                 blob.resize(size).await?;
@@ -396,7 +409,7 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         self.prune_guard(section)?;
 
         // Get the blob at the given section
-        if let Some(blob) = self.blobs.get(&section) {
+        if let Some(blob) = self.blobs.get_mut(&section) {
             // Truncate the blob to the given size
             let current = blob.size().await;
             if size < current {

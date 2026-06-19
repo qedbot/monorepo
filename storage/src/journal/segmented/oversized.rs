@@ -328,7 +328,7 @@ impl<E: BufferPooler + Storage + Metrics, I: Record + Send + Sync, V: CodecShare
     ///
     /// Returns a stream of `(section, position, entry)` tuples.
     pub async fn replay(
-        &self,
+        &mut self,
         start_section: u64,
         start_position: u64,
         buffer: NonZeroUsize,
@@ -339,17 +339,18 @@ impl<E: BufferPooler + Storage + Metrics, I: Record + Send + Sync, V: CodecShare
     }
 
     /// Sync both journals for given section.
-    pub async fn sync(&self, section: u64) -> Result<(), Error> {
-        try_join(self.index.sync(section), self.values.sync(section))
-            .await
-            .map(|_| ())
+    ///
+    /// Syncs run sequentially: section-buffer `sync` takes `&mut self`, so the two journals
+    /// cannot be synced concurrently.
+    pub async fn sync(&mut self, section: u64) -> Result<(), Error> {
+        self.index.sync(section).await?;
+        self.values.sync(section).await
     }
 
     /// Sync all sections.
-    pub async fn sync_all(&self) -> Result<(), Error> {
-        try_join(self.index.sync_all(), self.values.sync_all())
-            .await
-            .map(|_| ())
+    pub async fn sync_all(&mut self) -> Result<(), Error> {
+        self.index.sync_all().await?;
+        self.values.sync_all().await
     }
 
     /// Prune both journals. Returns true if any sections were pruned.

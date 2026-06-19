@@ -680,7 +680,7 @@ impl<E: Context, V: CodecShared> super::Reader for Reader<E, V> {
             blob_first_position(tail_blob, items_per_blob)?.max(bounds.start)
         };
         let tail_batches = TailReplayState::<E::Blob, V> {
-            reader: self.data.tail_reader.clone(),
+            reader: self.data.tail.clone(),
             positions: tail_first..bounds.end,
             byte_offset: if start_blob == tail_blob {
                 start_byte
@@ -1282,7 +1282,7 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
 
     /// Scan every frame in `writer`, returning the item count and valid prefix.
     async fn scan_blob(
-        writer: &Writer<E::Blob>,
+        writer: &mut Writer<E::Blob>,
         codec_config: &V::Cfg,
         compressed: bool,
     ) -> Result<BlobScan, Error> {
@@ -1328,7 +1328,9 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
         let mut items_in_newest = 0;
         let mut newest_blob = None;
         for &blob in &scanned {
-            let writer = &pending[&blob];
+            let writer = pending
+                .get_mut(&blob)
+                .expect("blob from scanned keys must exist in pending");
             let scan = Self::scan_blob(writer, codec_config, compressed).await?;
             if scan.items > items_per_blob {
                 return Err(Error::Corruption(format!(
@@ -1574,7 +1576,7 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
 
     /// Sync data blobs backing rebuilt offsets before the offsets are made durable.
     async fn sync_data_range(
-        pending: &BTreeMap<u64, Writer<E::Blob>>,
+        pending: &mut BTreeMap<u64, Writer<E::Blob>>,
         start_position: u64,
         end_position: u64,
         items_per_blob: u64,
@@ -1585,13 +1587,11 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
 
         let start_blob = position_to_blob(start_position, items_per_blob);
         let end_blob = position_to_blob(end_position - 1, items_per_blob);
-        futures::future::try_join_all(
-            pending
-                .range(start_blob..=end_blob)
-                .map(|(_, writer)| writer.sync()),
-        )
-        .await
-        .map_err(Error::Runtime)?;
+        // Syncs are sequential: each writer's `sync` takes `&mut self`, so the concurrent
+        // fan-out used previously is no longer possible.
+        for (_, writer) in pending.range_mut(start_blob..=end_blob) {
+            writer.sync().await.map_err(Error::Runtime)?;
+        }
         Ok(())
     }
 
@@ -1634,7 +1634,7 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
         let mut size = anchor;
         let mut blob = start_blob;
         loop {
-            let Some(writer) = pending.get(&blob) else {
+            let Some(writer) = pending.get_mut(&blob) else {
                 if skip > 0 {
                     // The data ends before the anchor.
                     return Ok(None);
@@ -1787,7 +1787,7 @@ impl<B: Blob, V: CodecShared> replay::Source for SealedReplayState<B, V> {
 
 /// Replays the writable tail through the snapshot's read handle.
 struct TailReplayState<B: Blob, V: CodecShared> {
-    reader: paged::Reader<B>,
+    reader: paged::Sealed<B>,
     /// Positions still to emit; `positions.end` is the snapshot's size.
     positions: Range<u64>,
     /// Byte offset of the next frame.
@@ -2037,7 +2037,7 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
             return Ok((offset, item_len));
         }
         assert!(blob > tail_blob, "cannot append to a sealed blob");
-        let writer = self.blobs.open_blob(blob).await?;
+        let mut writer = self.blobs.open_blob(blob).await?;
         let offset = writer.size().await;
         writer.append(&encoded).await.map_err(Error::Runtime)?;
         writer.sync().await.map_err(Error::Runtime)?;
@@ -2050,7 +2050,7 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     }
 
     /// Test helper: Sync one data blob.
-    pub(crate) async fn test_sync_data_blob(&self, blob: u64) -> Result<(), Error> {
+    pub(crate) async fn test_sync_data_blob(&mut self, blob: u64) -> Result<(), Error> {
         self.blobs.sync_blob(blob).await
     }
 }
@@ -3705,7 +3705,7 @@ mod tests {
 
             let mut encoded = Vec::new();
             encode_frame_into(None, &100u64, &mut encoded).unwrap();
-            pending[&0].append(&encoded).await.unwrap();
+            pending.get_mut(&0).unwrap().append(&encoded).await.unwrap();
             offsets.append(&0).await.unwrap();
 
             let result = Journal::<_, u64>::rebuild_offsets_from_anchor(
@@ -3969,7 +3969,7 @@ mod tests {
                 .open(&cfg.data_partition(), &1u64.to_be_bytes())
                 .await
                 .unwrap();
-            let writer = Writer::new(blob, size, 1024, cfg.page_cache.clone())
+            let mut writer = Writer::new(blob, size, 1024, cfg.page_cache.clone())
                 .await
                 .unwrap();
             writer.resize(offset).await.unwrap();
@@ -4021,7 +4021,7 @@ mod tests {
                     .open(&offsets_blob_partition, &0u64.to_be_bytes())
                     .await
                     .unwrap();
-                let append = Writer::new(
+                let mut append = Writer::new(
                     blob,
                     raw_size,
                     2048,
@@ -4087,7 +4087,7 @@ mod tests {
                     .open(&data_partition, &0u64.to_be_bytes())
                     .await
                     .unwrap();
-                let append = Writer::new(
+                let mut append = Writer::new(
                     blob,
                     raw_size,
                     2048,

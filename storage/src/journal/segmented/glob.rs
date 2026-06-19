@@ -163,12 +163,12 @@ impl<E: BufferPooler + Storage + Metrics, V: CodecShared> Glob<E, V> {
     }
 
     /// Sync section to disk (flushes write buffer).
-    pub async fn sync(&self, section: u64) -> Result<(), Error> {
+    pub async fn sync(&mut self, section: u64) -> Result<(), Error> {
         self.manager.sync(section).await
     }
 
     /// Sync all sections to disk.
-    pub async fn sync_all(&self) -> Result<(), Error> {
+    pub async fn sync_all(&mut self) -> Result<(), Error> {
         self.manager.sync_all().await
     }
 
