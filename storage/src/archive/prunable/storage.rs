@@ -433,7 +433,7 @@ impl<T: Translator, E: BufferPooler + Storage + Metrics, K: Array, V: CodecShare
         let pending: Vec<u64> = self.pending.iter().copied().collect();
         self.syncs.inc_by(pending.len() as u64);
 
-        // Sync oversized journal (handles both index and values).
+        // Sync oversized journal (handles both index and values)
         for s in &pending {
             self.oversized.sync(*s).await?;
         }

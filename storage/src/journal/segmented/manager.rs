@@ -13,6 +13,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
     Blob, BufferPool, Error as RError, Metrics, Storage,
 };
+use futures::future::try_join_all;
 use std::{collections::BTreeMap, future::Future, mem::take, num::NonZeroUsize};
 use tracing::debug;
 
@@ -226,11 +227,10 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
 
     /// Sync all sections to storage.
     pub async fn sync_all(&mut self) -> Result<(), Error> {
-        let mut count = 0u64;
-        for blob in self.blobs.values_mut() {
-            blob.sync().await.map_err(Error::Runtime)?;
-            count += 1;
-        }
+        let count = self.blobs.len() as u64;
+        try_join_all(self.blobs.values_mut().map(|b| b.sync()))
+            .await
+            .map_err(Error::Runtime)?;
         self.synced.inc_by(count);
         Ok(())
     }

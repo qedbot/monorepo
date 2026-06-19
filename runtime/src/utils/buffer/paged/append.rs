@@ -1,13 +1,13 @@
-//! Append-only access to a [Blob] through one write handle and any number of read handles.
+//! Append-only access to a [Blob] through a single writer.
 //!
 //! # Handles
 //!
-//! [Writer] is the unique write handle: it owns appending, syncing, resizing, replaying, and
-//! sealing, and is not cloneable, so at most one write handle exists per blob.
+//! [Writer] is the unique handle: it owns appending, syncing, resizing, replaying, and sealing,
+//! is not cloneable, and serves reads through `&self` methods.
 //!
-//! [Reader] is a cloneable read handle over the same blob. Any number of readers may read
-//! concurrently with the writer. [Writer::seal] consumes the write handle and returns an
-//! immutable [super::Sealed] handle. Outstanding [Reader]s remain valid after sealing.
+//! [Writer::snapshot] captures an owned, immutable [super::Sealed] read snapshot of the current
+//! contents that stays valid as the writer keeps appending. [Writer::seal] consumes the writer and
+//! returns an immutable [super::Sealed] handle.
 //!
 //! # Paging
 //!
@@ -177,7 +177,7 @@ impl<B: Blob> Writer<B> {
     /// underlying physical bytes, using the provided `cache_ref` for read caching, and a write
     /// buffer with capacity `capacity`. Rewinds the blob if necessary to ensure it only contains
     /// checksum-validated data.
-    async fn new(
+    pub async fn new(
         blob: B,
         original_blob_size: u64,
         capacity: usize,
@@ -305,7 +305,7 @@ impl<B: Blob> Writer<B> {
 
     /// Append all bytes in `buf` to the tip of the blob, returning the logical offset at which
     /// the first byte was written.
-    async fn append(&mut self, buf: &[u8]) -> Result<u64, Error> {
+    pub async fn append(&mut self, buf: &[u8]) -> Result<u64, Error> {
         let logical_page_size = self.cache_ref.page_size() as usize;
 
         // Bypass the append buffer and write whole pages directly when `buf` is large.
@@ -327,7 +327,7 @@ impl<B: Blob> Writer<B> {
 
     /// Append all bytes in `buf` to the tip of the blob, writing whole pages directly to the
     /// underlying blob instead of staging them in the write buffer when `buf` is large.
-    async fn append_owned(&mut self, buf: IoBuf) -> Result<u64, Error> {
+    pub async fn append_owned(&mut self, buf: IoBuf) -> Result<u64, Error> {
         let logical_page_size = self.cache_ref.page_size() as usize;
         let offset = self.buffer.size();
 
@@ -602,13 +602,8 @@ impl<B: Blob> Writer<B> {
         }
     }
 
-    /// Returns the logical size of the blob. This accounts for both written and buffered data.
-    const fn size(&self) -> u64 {
-        self.buffer.size()
-    }
-
     /// Returns the logical size of the blob.
-    const fn try_size(&self) -> Option<u64> {
+    pub const fn try_size(&self) -> Option<u64> {
         Some(self.buffer.size())
     }
 
@@ -620,7 +615,7 @@ impl<B: Blob> Writer<B> {
     ///
     /// The page cache is consulted first to minimize the risk of writer starvation from a
     /// burst of buffer reads (which jump ahead of queued writers on the buffer lock).
-    fn try_read_sync(&self, offset: u64, buf: &mut [u8]) -> bool {
+    pub fn try_read_sync(&self, offset: u64, buf: &mut [u8]) -> bool {
         if self.cache_ref.read_cached(self.id, buf, offset) == buf.len() {
             return true;
         }
@@ -636,7 +631,7 @@ impl<B: Blob> Writer<B> {
     }
 
     /// Read exactly `len` immutable bytes starting at `offset`.
-    async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
+    pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         // Read into a temporary contiguous buffer and copy back to preserve structure.
         // SAFETY: read_into below initializes all `len` bytes.
         let mut buf = unsafe { self.cache_ref.pool().alloc_len(len) };
@@ -652,7 +647,7 @@ impl<B: Blob> Writer<B> {
     ///
     /// Returns the buffer (truncated to actual bytes read) and the number of bytes read.
     /// Returns an error if no bytes are available at the given offset.
-    async fn read_up_to(
+    pub async fn read_up_to(
         &self,
         logical_offset: u64,
         len: usize,
@@ -683,7 +678,7 @@ impl<B: Blob> Writer<B> {
     ///
     /// Returns the number of items fully served without a blob read (from the tip buffer and the
     /// page cache). The remaining items required at least one blob read.
-    async fn read_many_into(
+    pub async fn read_many_into(
         &self,
         buf: &mut [u8],
         offsets: &[u64],
@@ -735,7 +730,7 @@ impl<B: Blob> Writer<B> {
     ///
     /// This method allows reading directly into a mutable slice without taking ownership of the
     /// buffer or requiring a specific buffer type.
-    async fn read_into(&self, buf: &mut [u8], logical_offset: u64) -> Result<(), Error> {
+    pub async fn read_into(&self, buf: &mut [u8], logical_offset: u64) -> Result<(), Error> {
         // Ensure the read doesn't overflow.
         let end_offset = logical_offset
             .checked_add(buf.len() as u64)
@@ -1055,7 +1050,7 @@ impl<B: Blob> Writer<B> {
     ///
     /// This is not a durable operation. Buffered data may be plainly written so the replay can
     /// read it, but callers must still use [`sync`](Self::sync) if that data must survive a crash.
-    async fn replay(&mut self, buffer_size: NonZeroUsize) -> Result<Replay<B>, Error> {
+    pub async fn replay(&mut self, buffer_size: NonZeroUsize) -> Result<Replay<B>, Error> {
         let logical_page_size = self.cache_ref.page_size();
         let logical_page_size_nz =
             NonZeroU16::new(logical_page_size as u16).expect("page_size is non-zero");
@@ -1107,7 +1102,7 @@ impl<B: Blob> Writer<B> {
     /// from the blob; copying them makes the snapshot self-contained. Full pages below the buffer
     /// are read from the shared page cache (falling back to the blob) exactly as for any sealed
     /// blob. Appends-only means those pages never change under the snapshot.
-    fn snapshot(&self) -> super::Sealed<B> {
+    pub fn snapshot(&self) -> super::Sealed<B> {
         let size = self.buffer.size();
         let partial_page = if self.buffer.is_empty() {
             None
@@ -1137,7 +1132,7 @@ impl<B: Blob> Writer<B> {
     /// A single physical write can be persisted with [`Blob::write_at_sync`]. If there
     /// are earlier unsynced mutations, or if the flush emits multiple physical writes,
     /// durability is completed with [`Blob::sync`].
-    async fn sync(&mut self) -> Result<(), Error> {
+    pub async fn sync(&mut self) -> Result<(), Error> {
         // Flush any buffered data, including any partial page.
         // A single emitted write can be made durable directly during the flush.
         if self.flush_internal(true, true).await? {
@@ -1159,7 +1154,7 @@ impl<B: Blob> Writer<B> {
     /// - Concurrent mutable operations (append, resize) are not supported and will cause data loss.
     /// - Concurrent readers which try to read past the new size during the resize may error.
     /// - The resize is not guaranteed durable until the next sync.
-    async fn resize(&mut self, size: u64) -> Result<(), Error> {
+    pub async fn resize(&mut self, size: u64) -> Result<(), Error> {
         let current_size = self.buffer.size();
         if size == current_size {
             return Ok(());
@@ -1293,7 +1288,7 @@ impl<B: Blob> Writer<B> {
 
     /// Page-cache id used for reads. Exposed for tests.
     #[cfg(test)]
-    const fn cache_id(&self) -> u64 {
+    pub(super) const fn cache_id(&self) -> u64 {
         self.id
     }
 }
@@ -1306,65 +1301,21 @@ impl<B: Blob> Writer<B> {
 /// is taken via [Writer::snapshot], and [Writer::seal] consumes the writer into an immutable
 /// [`super::Sealed`] handle.
 pub struct Writer<B: Blob> {
-    shared: Shared<B>,
+    /// The underlying blob being wrapped.
+    blob_state: BlobState<B>,
+
+    /// Unique id assigned to this blob by the page cache.
+    id: u64,
+
+    /// A reference to the page cache that manages read caching for this blob.
+    cache_ref: CacheRef,
+
+    /// The write buffer containing any logical bytes following the last full page boundary in the
+    /// underlying blob.
+    buffer: Buffer,
 }
 
 impl<B: Blob> Writer<B> {
-    /// Create a new [Writer] wrapping the provided `blob` that is known to have `blob_size`
-    /// underlying physical bytes, using the provided `cache_ref` for read caching, and a write
-    /// buffer with capacity `capacity`. Rewinds the blob if necessary to ensure it only contains
-    /// checksum-validated data.
-    pub async fn new(
-        blob: B,
-        original_blob_size: u64,
-        capacity: usize,
-        cache_ref: CacheRef,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            shared: Shared::new(blob, original_blob_size, capacity, cache_ref).await?,
-        })
-    }
-
-    /// Capture an owned, read-only [`super::Sealed`] snapshot of the blob's current contents.
-    ///
-    /// The snapshot is independent of the writer: subsequent appends do not change what it reads.
-    pub fn snapshot(&self) -> super::Sealed<B> {
-        self.shared.snapshot()
-    }
-
-    /// Append `buf` to the logical end of the blob, returning the logical offset at which the
-    /// first byte was written.
-    pub async fn append(&mut self, buf: &[u8]) -> Result<u64, Error> {
-        self.shared.append(buf).await
-    }
-
-    /// Append all bytes in `buf` to the logical end of the blob, returning the logical offset at
-    /// which the first byte was written. Large appends write whole pages directly to the
-    /// underlying blob instead of staging them in the write buffer.
-    pub async fn append_owned(&mut self, buf: IoBuf) -> Result<u64, Error> {
-        self.shared.append_owned(buf).await
-    }
-
-    /// Flushes buffered data and makes all pending mutations durable.
-    pub async fn sync(&mut self) -> Result<(), Error> {
-        self.shared.sync().await
-    }
-
-    /// Resize the blob to the given logical `size`.
-    ///
-    /// # Warnings
-    ///
-    /// - The resize is not guaranteed durable until the next sync.
-    pub async fn resize(&mut self, size: u64) -> Result<(), Error> {
-        self.shared.resize(size).await
-    }
-
-    /// Returns a [Replay] for sequentially reading all logical bytes of the blob. Flushes any
-    /// buffered bytes (without fsync) so the replay observes them.
-    pub async fn replay(&mut self, buffer_size: NonZeroUsize) -> Result<Replay<B>, Error> {
-        self.shared.replay(buffer_size).await
-    }
-
     /// Consume the write handle and return an immutable [`super::Sealed`] handle for the same
     /// blob.
     ///
@@ -1374,98 +1325,42 @@ impl<B: Blob> Writer<B> {
     pub async fn seal(mut self) -> Result<super::Sealed<B>, Error> {
         // Flush all buffered data (including the partial page) to the blob without an fsync. This
         // mirrors the pre-flush done by [`Self::replay`].
-        self.shared.flush_internal(true, false).await?;
+        self.flush_internal(true, false).await?;
 
         // After flush, the buffer holds at most the partial-page logical bytes and `blob_state`
         // reflects the on-disk state of that page.
-        let logical_page_size = self.shared.cache_ref.page_size();
-        let full_pages = self.shared.blob_state.current_page;
+        let logical_page_size = self.cache_ref.page_size();
+        let full_pages = self.blob_state.current_page;
         assert_eq!(
             full_pages.checked_mul(logical_page_size),
-            Some(self.shared.buffer.offset),
+            Some(self.buffer.offset),
             "flushed page count is inconsistent with the buffer offset"
         );
         // Copy the partial page into a precisely-sized allocation so the sealed handle does not
         // keep the (much larger) append buffer alive.
-        let partial_page = if self.shared.buffer.is_empty() {
+        let partial_page = if self.buffer.is_empty() {
             None
         } else {
-            let mut copy = self.shared.cache_ref.pool().alloc(self.shared.buffer.len());
-            copy.put_slice(self.shared.buffer.as_ref());
+            let mut copy = self.cache_ref.pool().alloc(self.buffer.len());
+            copy.put_slice(self.buffer.as_ref());
             Some(copy.freeze())
         };
-        let size = self.shared.buffer.size();
-        let blob = self.shared.blob_state.blob.clone();
+        let size = self.buffer.size();
+        let blob = self.blob_state.blob.clone();
 
         Ok(super::Sealed::new(
             blob,
             size,
             partial_page,
-            self.shared.cache_ref.clone(),
-            self.shared.id,
+            self.cache_ref.clone(),
+            self.id,
         ))
     }
 
     /// Returns the logical size of the blob. This accounts for both written and buffered data.
     #[allow(clippy::unused_async)]
     pub async fn size(&self) -> u64 {
-        self.shared.size()
-    }
-
-    /// Returns the logical size of the blob if it can be observed without waiting.
-    pub const fn try_size(&self) -> Option<u64> {
-        self.shared.try_size()
-    }
-
-    /// Read into `buf` if it can be done synchronously (e.g. without I/O), returning `false`
-    /// otherwise.
-    ///
-    /// Returns `true` only if all `buf.len()` bytes were satisfied. When `false` is returned, the
-    /// contents of `buf` are unspecified.
-    pub fn try_read_sync(&self, offset: u64, buf: &mut [u8]) -> bool {
-        self.shared.try_read_sync(offset, buf)
-    }
-
-    /// Read exactly `len` immutable bytes starting at `offset`.
-    pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
-        self.shared.read_at(offset, len).await
-    }
-
-    /// Reads up to `len` bytes starting at `logical_offset`, but only as many as are available.
-    pub async fn read_up_to(
-        &self,
-        logical_offset: u64,
-        len: usize,
-        bufs: impl Into<IoBufMut> + Send,
-    ) -> Result<(IoBufMut, usize), Error> {
-        self.shared.read_up_to(logical_offset, len, bufs).await
-    }
-
-    /// Read multiple fixed-size items at sorted byte offsets into a contiguous caller buffer.
-    ///
-    /// `buf` must be exactly `offsets.len() * item_size` bytes. All offsets must be sorted,
-    /// non-overlapping, and within bounds.
-    ///
-    /// Returns the number of items fully served without a blob read (from the tip buffer and the
-    /// page cache). The remaining items required at least one blob read.
-    pub async fn read_many_into(
-        &self,
-        buf: &mut [u8],
-        offsets: &[u64],
-        item_size: NonZeroUsize,
-    ) -> Result<usize, Error> {
-        self.shared.read_many_into(buf, offsets, item_size).await
-    }
-
-    /// Reads bytes starting at `logical_offset` into `buf`.
-    pub async fn read_into(&self, buf: &mut [u8], logical_offset: u64) -> Result<(), Error> {
-        self.shared.read_into(buf, logical_offset).await
-    }
-
-    /// Page-cache id used for reads. Exposed for tests.
-    #[cfg(test)]
-    pub(super) const fn cache_id(&self) -> u64 {
-        self.shared.cache_id()
+        self.buffer.size()
     }
 }
 
@@ -2084,17 +1979,14 @@ mod tests {
             assert_eq!(append.size().await, 500);
 
             // The buffered suffix is a copy, not a view that would pin the input allocation.
-            let tip_ptr = append.shared.buffer.as_ref().as_ptr() as usize;
+            let tip_ptr = append.buffer.as_ref().as_ptr() as usize;
             assert!(!src_range.contains(&tip_ptr));
 
             // The directly written pages populate the page cache, exactly as a buffered flush
             // would.
             let mut probe = vec![0u8; PAGE_SIZE.get() as usize];
             assert_eq!(
-                append
-                    .shared
-                    .cache_ref
-                    .read_cached(append.shared.id, &mut probe, 0),
+                append.cache_ref.read_cached(append.id, &mut probe, 0),
                 PAGE_SIZE.get() as usize
             );
             assert_eq!(probe, &data[..PAGE_SIZE.get() as usize]);
@@ -2352,7 +2244,7 @@ mod tests {
             assert_eq!(append.size().await, 530);
 
             // Only the partial-page suffix remains buffered (530 = 5 full pages + 15 bytes).
-            assert_eq!(append.shared.buffer.len(), 15);
+            assert_eq!(append.buffer.len(), 15);
 
             let read_buf = append.read_at(0, 530).await.unwrap().coalesce();
             assert_eq!(read_buf, &all[..]);
@@ -2833,7 +2725,7 @@ mod tests {
         };
 
         let result =
-            Shared::<crate::storage::memory::Blob>::identify_protected_regions(Some(&record));
+            Writer::<crate::storage::memory::Blob>::identify_protected_regions(Some(&record));
         assert!(result.is_some());
         let (prefix_len, protected_crc) = result.unwrap();
         assert_eq!(prefix_len, 50);
@@ -2854,7 +2746,7 @@ mod tests {
         };
 
         let result =
-            Shared::<crate::storage::memory::Blob>::identify_protected_regions(Some(&record));
+            Writer::<crate::storage::memory::Blob>::identify_protected_regions(Some(&record));
         assert!(result.is_some());
         let (prefix_len, protected_crc) = result.unwrap();
         assert_eq!(prefix_len, 100);
@@ -2875,7 +2767,7 @@ mod tests {
         };
 
         let result =
-            Shared::<crate::storage::memory::Blob>::identify_protected_regions(Some(&record));
+            Writer::<crate::storage::memory::Blob>::identify_protected_regions(Some(&record));
         assert!(result.is_some());
         let (prefix_len, protected_crc) = result.unwrap();
         assert_eq!(prefix_len, 100);
@@ -2927,7 +2819,7 @@ mod tests {
 
             // Convert buffered logical bytes into physical-page writes.
             let (physical_pages, partial_page_state) =
-                append.shared.to_physical_pages(&buffer, true, None);
+                append.to_physical_pages(&buffer, true, None);
 
             // Two full pages should each contribute a logical slice and a CRC slice, and the
             // trailing partial page should contribute one materialized padded physical page.
